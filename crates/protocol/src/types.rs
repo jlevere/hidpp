@@ -8,6 +8,18 @@ use bitflags::bitflags;
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DeviceIndex(pub u8);
 
+impl core::str::FromStr for DeviceIndex {
+    type Err = core::num::ParseIntError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let hex = value
+            .strip_prefix("0x")
+            .or_else(|| value.strip_prefix("0X"))
+            .unwrap_or(value);
+        u8::from_str_radix(hex, 16).map(Self)
+    }
+}
+
 impl DeviceIndex {
     /// BLE direct connection (no receiver).
     pub const BLE_DIRECT: Self = Self(0xFF);

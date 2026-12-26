@@ -3,8 +3,8 @@ use crate::types::FeatureIndex;
 /// HID++ 2.0 error codes returned by the device.
 ///
 /// When a device returns an error, the response has `feature_index = 0xFF`,
-/// byte 3 contains the feature index that caused the error, and byte 4
-/// contains the error code.
+/// byte 3 contains the feature index that caused the error, byte 4 echoes
+/// the function and software ID, and byte 5 contains the error code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum HidppError {
     #[error("no error")]

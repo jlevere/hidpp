@@ -122,7 +122,7 @@ impl<const N: usize> Report<N> {
             return None;
         }
         let orig_feature_index = FeatureIndex(self.buf[3]);
-        let error_code = HidppError::from_code(self.buf[4]);
+        let error_code = HidppError::from_code(self.buf[5]);
         Some((orig_feature_index, error_code))
     }
 
@@ -140,6 +140,25 @@ impl<const N: usize> Report<N> {
 }
 
 impl LongReport {
+    pub fn matches_request(&self, request: &Self) -> bool {
+        let header = if self.is_error() {
+            &self.buf[3..5]
+        } else {
+            &self.buf[2..4]
+        };
+        self.is_from(request.device_index()) && header == &request.buf[2..4]
+    }
+
+    pub fn is_from(&self, device: DeviceIndex) -> bool {
+        // Some direct Bluetooth devices answer index FF with 00.
+        self.device_index() == device
+            || (device == DeviceIndex::BLE_DIRECT && self.device_index().0 == 0)
+    }
+
+    pub fn is_notification(&self) -> bool {
+        !self.is_error() && self.sw_id() == SoftwareId(0)
+    }
+
     /// Build a HID++ 2.0 long report request.
     pub fn request(
         device: DeviceIndex,
@@ -220,12 +239,40 @@ mod tests {
         report.buf[1] = 0xFF; // device index
         report.buf[2] = 0xFF; // error indicator
         report.buf[3] = 0x05; // original feature index
-        report.buf[4] = 0x02; // InvalidArgument
+        report.buf[4] = 0x31; // original function and software ID
+        report.buf[5] = 0x02; // InvalidArgument
 
         assert!(report.is_error());
         let (idx, err) = report.decode_error().unwrap();
         assert_eq!(idx, FeatureIndex(0x05));
         assert_eq!(err, HidppError::InvalidArgument);
+    }
+
+    #[test]
+    fn response_identity_includes_device_and_echoed_function() {
+        let request = LongReport::request(
+            DeviceIndex::BLE_DIRECT,
+            FeatureIndex(5),
+            FunctionId(3),
+            SoftwareId(1),
+            &[],
+        );
+        let mut reply = request.clone();
+        reply.set_device_index(DeviceIndex(0));
+        assert!(reply.matches_request(&request));
+        reply.set_device_index(DeviceIndex::RECEIVER_1);
+        assert!(!reply.matches_request(&request));
+        reply.buf[..6].copy_from_slice(&[0x11, 0xff, 0xff, 5, 0x31, 8]);
+        assert!(reply.matches_request(&request));
+        assert_eq!(
+            reply.decode_error(),
+            Some((FeatureIndex(5), HidppError::Busy))
+        );
+        for header in [0x30, 0x32, 0x21] {
+            reply.buf[4] = header;
+            assert!(!reply.matches_request(&request));
+            assert!(!reply.is_notification());
+        }
     }
 
     #[test]
