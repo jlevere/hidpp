@@ -1,39 +1,22 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-/// Integration tests that talk to real hardware.
-///
-/// These require a Logitech HID++ device connected (BLE or via receiver).
-/// Run with: `cargo test -p hidpp-device --test integration`
-///
-/// Skips gracefully if no device is found.
+//! Integration tests that talk to real hardware.
+//!
+//! These require a Logitech HID++ device connected (BLE or via receiver).
+//! Run with: `cargo test -p hidpp-device --test integration -- --ignored --test-threads=1`
+//!
+//! The write test temporarily changes DPI.
 use hidpp::feature_id;
 use hidpp::features::smart_shift;
 use hidpp_device::Device;
-use hidpp_transport::native::HidapiEnumerator;
 
-async fn open_device() -> Option<Device> {
-    let enumerator = HidapiEnumerator::new().ok()?;
-    let devices = enumerator.enumerate();
-    let info = devices.first()?;
-    let transport = enumerator.open(info).ok()?;
-    let index = Device::probe_device_index(&transport).await.ok()?;
-    Device::open(transport, index).await.ok()
-}
-
-macro_rules! require_device {
-    () => {
-        match open_device().await {
-            Some(d) => d,
-            None => {
-                eprintln!("SKIP: no HID++ device connected");
-                return;
-            }
-        }
-    };
+async fn open_device() -> Device {
+    Device::open_first(None).await.expect("open HID++ device")
 }
 
 #[tokio::test]
+#[ignore = "requires an attached HID++ device"]
 async fn device_discovery() {
-    let device = require_device!();
+    let device = open_device().await;
 
     assert!(!device.name().is_empty());
     assert!(device.features().count() > 10);
@@ -51,8 +34,9 @@ async fn device_discovery() {
 }
 
 #[tokio::test]
+#[ignore = "requires an attached HID++ device"]
 async fn feature_enumeration() {
-    let device = require_device!();
+    let device = open_device().await;
 
     // Print all features for debugging.
     for feature in device.features() {
@@ -65,8 +49,9 @@ async fn feature_enumeration() {
 }
 
 #[tokio::test]
+#[ignore = "requires an attached HID++ device"]
 async fn battery_read() {
-    let device = require_device!();
+    let device = open_device().await;
     if !device.supports(feature_id::UNIFIED_BATTERY) {
         eprintln!("SKIP: device doesn't support UnifiedBattery");
         return;
@@ -86,8 +71,9 @@ async fn battery_read() {
 }
 
 #[tokio::test]
+#[ignore = "requires an attached HID++ device"]
 async fn dpi_read() {
-    let device = require_device!();
+    let device = open_device().await;
     if !device.supports(feature_id::ADJUSTABLE_DPI) {
         eprintln!("SKIP: device doesn't support AdjustableDPI");
         return;
@@ -100,8 +86,9 @@ async fn dpi_read() {
 }
 
 #[tokio::test]
+#[ignore = "requires an attached HID++ device"]
 async fn dpi_write_and_restore() {
-    let device = require_device!();
+    let device = open_device().await;
     if !device.supports(feature_id::ADJUSTABLE_DPI) {
         eprintln!("SKIP: device doesn't support AdjustableDPI");
         return;
@@ -112,21 +99,22 @@ async fn dpi_write_and_restore() {
 
     // Set to 1600.
     let applied = device.dpi_set(1600).await.expect("DPI set failed");
-    assert_eq!(applied, 1600, "DPI set returned wrong value");
 
     // Read back.
-    let readback = device.dpi_get().await.expect("DPI readback failed");
-    assert_eq!(readback, 1600, "DPI readback mismatch");
+    let readback = device.dpi_get().await;
 
     // Restore.
     let restored = device.dpi_set(original).await.expect("DPI restore failed");
     assert_eq!(restored, original, "DPI restore mismatch");
+    assert_eq!(applied, 1600, "DPI set returned wrong value");
+    assert_eq!(readback.expect("DPI readback failed"), 1600);
     println!("DPI: {original} → 1600 → {restored}");
 }
 
 #[tokio::test]
+#[ignore = "requires an attached HID++ device"]
 async fn smartshift_read() {
-    let device = require_device!();
+    let device = open_device().await;
     if !device.has_smart_shift() {
         eprintln!("SKIP: device doesn't support SmartShift");
         return;
@@ -149,8 +137,9 @@ async fn smartshift_read() {
 }
 
 #[tokio::test]
+#[ignore = "requires an attached HID++ device"]
 async fn hires_wheel_read() {
-    let device = require_device!();
+    let device = open_device().await;
     if !device.supports(feature_id::HIRES_WHEEL) {
         eprintln!("SKIP: device doesn't support HiResWheel");
         return;
@@ -168,8 +157,9 @@ async fn hires_wheel_read() {
 }
 
 #[tokio::test]
+#[ignore = "requires an attached HID++ device"]
 async fn thumbwheel_read() {
-    let device = require_device!();
+    let device = open_device().await;
     if !device.supports(feature_id::THUMBWHEEL) {
         eprintln!("SKIP: device doesn't support Thumbwheel");
         return;
@@ -187,8 +177,9 @@ async fn thumbwheel_read() {
 }
 
 #[tokio::test]
+#[ignore = "requires an attached HID++ device"]
 async fn host_info_read() {
-    let device = require_device!();
+    let device = open_device().await;
     if !device.supports(feature_id::CHANGE_HOST) {
         eprintln!("SKIP: device doesn't support ChangeHost");
         return;
@@ -211,8 +202,9 @@ async fn host_info_read() {
 }
 
 #[tokio::test]
+#[ignore = "requires an attached HID++ device"]
 async fn config_export() {
-    let device = require_device!();
+    let device = open_device().await;
 
     let config = device.export_config().await.expect("config export failed");
     let toml = config.to_toml().expect("TOML serialize failed");
@@ -229,8 +221,9 @@ async fn config_export() {
 }
 
 #[tokio::test]
+#[ignore = "requires an attached HID++ device"]
 async fn raw_request_feature_set() {
-    let device = require_device!();
+    let device = open_device().await;
 
     // Raw request: FeatureSet GetCount (feature 0x0001, function 0).
     let resp = device

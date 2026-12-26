@@ -16,6 +16,7 @@
         };
 
         craneLib = crane.mkLib pkgs;
+        version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
 
         # Source filter: Rust files + data files needed by include_str!().
         # cleanCargoSource strips non-Rust files, so we add back .json data.
@@ -24,18 +25,23 @@
           filter = path: type:
             (craneLib.filterCargoSources path type)
             || (builtins.match ".*\\.json$" path != null)
-            || (builtins.match ".*\\.toml$" path != null);
+            || (builtins.baseNameOf path == "Info.plist");
         };
 
         # Common args for all native crate builds.
-        # Excludes hidpp-web (WASM-only, can't build natively).
+        # The browser module is built separately with wasm-pack.
         commonArgs = {
+          pname = "hidpp";
+          inherit version;
           src = rustSrc;
           cargoExtraArgs = "--workspace --exclude hidpp-web";
-          buildInputs = [ pkgs.hidapi ] ++ pkgs.lib.optionals pkgs.stdenv.isDarwin [
+          buildInputs = pkgs.lib.optionals pkgs.stdenv.isDarwin [
             pkgs.apple-sdk_15
           ] ++ pkgs.lib.optionals pkgs.stdenv.isLinux [
-            pkgs.udev
+            pkgs.gtk3
+            pkgs.libxkbcommon
+            pkgs.xdotool
+            pkgs.libayatana-appindicator
           ];
           nativeBuildInputs = [ pkgs.pkg-config ];
         };
@@ -60,7 +66,7 @@
         # (macOS grants permissions to bundles, not bare binaries).
         hidpp-app = pkgs.stdenv.mkDerivation {
           pname = "hidpp";
-          version = "0.1.1";
+          inherit version;
           src = ./bundle;
 
           buildInputs = [ hidpp-daemon hidpp-cli ];
@@ -84,7 +90,7 @@
         # Opens with the .app and an alias to /Applications for drag-to-install.
         hidpp-dmg = pkgs.stdenv.mkDerivation {
           pname = "hidpp-dmg";
-          version = "0.1.1";
+          inherit version;
           src = ./bundle;
 
           buildInputs = [ hidpp-app ];
@@ -140,8 +146,7 @@
           });
           tests = craneLib.cargoTest (commonArgs // {
             inherit cargoArtifacts;
-            # Only run unit tests — integration tests need real HID hardware.
-            cargoTestExtraArgs = "--lib";
+            cargoTestExtraArgs = "--all-features";
           });
         };
 
@@ -165,8 +170,6 @@
             pkgs.wasm-bindgen-cli
             pkgs.lld
 
-            # Native HID
-            pkgs.hidapi
             pkgs.pkg-config
 
             # Frontend
@@ -174,7 +177,7 @@
           ];
 
           shellHook = ''
-            echo "logi-re workbench"
+            echo "HID++ workbench"
             echo ""
             echo "RE:    rizin <binary>  |  r2 <binary>"
             echo "Rust:  cargo build  |  cargo test  |  wasm-pack build crates/wasm"

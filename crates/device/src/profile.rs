@@ -8,7 +8,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-const DB_JSON: &str = include_str!("../data/devices_full.json");
+pub const DB_JSON: &str = include_str!("../data/devices_full.json");
 
 static DB: LazyLock<ProfileDb> = LazyLock::new(|| {
     let raw: RawDb = serde_json::from_str(DB_JSON).unwrap_or_default();

@@ -9,7 +9,10 @@ use hidpp::features::{
 };
 use hidpp::report::LongReport;
 use hidpp::types::{DeviceIndex, FeatureFlags, FeatureId, FeatureIndex, FunctionId, SoftwareId};
-use hidpp_transport::native::HidapiTransport;
+use hidpp_transport::{
+    TransportError,
+    native::{NativeEnumerator, NativeTransport},
+};
 
 /// Error type for device operations.
 #[derive(Debug, thiserror::Error)]
@@ -20,6 +23,8 @@ pub enum DeviceError {
     Decode(#[from] DecodeError),
     #[error("feature {0} not supported by this device")]
     FeatureNotSupported(FeatureId),
+    #[error("invalid device setting: {0}")]
+    InvalidSetting(String),
     #[error("device did not respond to ping")]
     PingFailed,
 }
@@ -38,7 +43,7 @@ pub struct FeatureEntry {
 /// Wraps a transport and provides typed access to device features.
 /// All features are discovered automatically on open via FeatureSet enumeration.
 pub struct Device {
-    transport: HidapiTransport,
+    transport: NativeTransport,
     device_index: DeviceIndex,
     sw_id: SoftwareId,
     protocol_version: (u8, u8),
@@ -48,6 +53,26 @@ pub struct Device {
 }
 
 impl Device {
+    pub async fn open_first(index: Option<DeviceIndex>) -> Result<Self, DeviceError> {
+        let enumerator = NativeEnumerator::discover().await?;
+        let devices = enumerator.enumerate();
+        let info = devices.first().ok_or(TransportError::DeviceNotFound)?;
+        let transport = enumerator.connect(info).await?;
+        let index = match index {
+            Some(index) => index,
+            None => Self::probe_device_index(&transport).await?,
+        };
+        Self::open(transport, index).await
+    }
+
+    pub fn device_index(&self) -> DeviceIndex {
+        self.device_index
+    }
+
+    pub fn product_id(&self) -> u16 {
+        self.transport.product_id()
+    }
+
     /// Probe which device index responds to a ping on this transport.
     ///
     /// Tries BLE direct (0xFF) first, then receiver slots 1–6.
@@ -55,7 +80,7 @@ impl Device {
     /// Each probe uses a distinct sw_id so stale pending requests
     /// from timed-out probes don't match subsequent responses.
     pub async fn probe_device_index(
-        transport: &HidapiTransport,
+        transport: &NativeTransport,
     ) -> Result<DeviceIndex, DeviceError> {
         for (i, &index) in DeviceIndex::PROBE_ORDER.iter().enumerate() {
             let sw_id = SoftwareId::new((i as u8 + 1).min(0x0F));
@@ -65,6 +90,7 @@ impl Device {
                     tracing::info!("probed device index 0x{:02X} — responded", index.0);
                     return Ok(index);
                 }
+                Ok(Err(err)) if !matches!(err, TransportError::Timeout) => return Err(err.into()),
                 _ => continue,
             }
         }
@@ -73,7 +99,7 @@ impl Device {
 
     /// Connect to a device, ping it, and discover all features.
     pub async fn open(
-        transport: HidapiTransport,
+        transport: NativeTransport,
         device_index: DeviceIndex,
     ) -> Result<Self, DeviceError> {
         let sw_id = SoftwareId::DEFAULT;
@@ -175,7 +201,7 @@ impl Device {
 
     /// Read device name and type via feature 0x0005.
     async fn read_device_name(
-        transport: &HidapiTransport,
+        transport: &NativeTransport,
         device_index: DeviceIndex,
         sw_id: SoftwareId,
         features: &BTreeMap<FeatureId, FeatureEntry>,
@@ -280,6 +306,11 @@ impl Device {
         function: u8,
         params: &[u8],
     ) -> Result<LongReport, DeviceError> {
+        if function > 15 || params.len() > 16 {
+            return Err(DeviceError::InvalidSetting(
+                "expected function 0-15 and at most 16 bytes".into(),
+            ));
+        }
         let idx = self.feature_index(feature_id)?;
         let report = LongReport::request(
             self.device_index,
@@ -562,15 +593,7 @@ impl Device {
         };
 
         let smartshift = if self.has_smart_shift() {
-            let state = self.smart_shift_get().await?;
-            Some(SmartShiftSection {
-                mode: match state.mode {
-                    smart_shift::WheelMode::FreeScroll => "freespin".into(),
-                    smart_shift::WheelMode::Ratchet => "ratchet".into(),
-                },
-                auto_disengage: state.auto_disengage,
-                torque: state.tunable_torque,
-            })
+            Some(self.smart_shift_get().await?.into())
         } else {
             None
         };
@@ -609,7 +632,7 @@ impl Device {
         Ok(DeviceConfig {
             device: DeviceSection {
                 name: self.name.clone(),
-                pid: format!("{:04X}", 0), // filled by caller if needed
+                pid: format!("{:04X}", self.product_id()),
                 device_type: device_type_str,
                 protocol: format!("{major}.{minor}"),
             },
@@ -623,6 +646,27 @@ impl Device {
 
     /// Apply settings from a config. Only applies sections that are present.
     pub async fn import_config(&self, config: &crate::DeviceConfig) -> Result<(), DeviceError> {
+        // Validate every writable section before changing any settings.
+        if config.dpi.is_some() {
+            self.feature_index(hidpp::feature_id::ADJUSTABLE_DPI)?;
+        }
+        if let Some(ss) = &config.smartshift {
+            if !matches!(ss.mode.as_str(), "ratchet" | "free" | "freespin") {
+                return Err(DeviceError::InvalidSetting(format!(
+                    "SmartShift mode {:?}",
+                    ss.mode
+                )));
+            }
+            if !self.has_smart_shift() {
+                return Err(DeviceError::FeatureNotSupported(
+                    hidpp::feature_id::SMART_SHIFT,
+                ));
+            }
+        }
+        if config.wheel.is_some() {
+            self.feature_index(hidpp::feature_id::HIRES_WHEEL)?;
+        }
+
         if let Some(dpi) = &config.dpi {
             self.dpi_set(dpi.value).await?;
             tracing::info!("Applied DPI: {}", dpi.value);

@@ -1,271 +1,289 @@
-use std::sync::Arc;
 use std::time::Duration;
 
-use hidapi::{HidApi, HidDevice};
-use tokio::sync::{Mutex, broadcast, mpsc};
-
+use async_hid::{
+    AsyncHidRead, AsyncHidWrite, Device, DeviceEvent, DeviceId, DeviceWriter, HidBackend, HidError,
+};
+use futures_lite::{StreamExt, future::block_on};
 use hidpp::report::{LongReport, REPORT_ID_LONG};
-use hidpp::types::{FeatureIndex, FunctionId, SoftwareId};
+use tokio::sync::{Mutex, broadcast, mpsc};
 
 use crate::{DeviceInfo, TransportError};
 
-/// Logitech vendor ID.
-const LOGITECH_VID: u16 = 0x046D;
+pub use NativeEnumerator as HidapiEnumerator;
+pub use NativeTransport as HidapiTransport;
 
-/// HID++ vendor-specific usage pages.
-const HIDPP_USAGE_PAGE_FF43: u16 = 0xFF43;
-const HIDPP_USAGE_PAGE_FF00: u16 = 0xFF00;
-
-/// Default timeout for waiting on a response (ms).
-/// Used both as hidapi read timeout (i32) and tokio timeout (u64).
-const RESPONSE_TIMEOUT_MS: u64 = 2000;
-
-/// Enumerate connected Logitech HID++ devices.
-pub struct HidapiEnumerator {
-    api: HidApi,
+fn is_hidpp(device: &Device) -> bool {
+    device.vendor_id == 0x046d && matches!(device.usage_page, 0xff43 | 0xff00)
 }
 
-impl HidapiEnumerator {
+fn path(id: &DeviceId) -> String {
+    match id {
+        #[cfg(target_os = "macos")]
+        DeviceId::RegistryEntryId(id) => format!("DevSrvsID:{id}"),
+        #[cfg(target_os = "linux")]
+        DeviceId::DevPath(path) => path.to_string_lossy().into_owned(),
+        #[cfg(target_os = "windows")]
+        DeviceId::UncPath(path) => path.to_string_lossy(),
+        other => format!("{other:?}"),
+    }
+}
+
+impl From<HidError> for TransportError {
+    fn from(error: HidError) -> Self {
+        match error {
+            HidError::Disconnected | HidError::NotConnected => Self::Disconnected,
+            other => Self::Io(other.to_string()),
+        }
+    }
+}
+
+pub fn watch_arrivals(tx: mpsc::Sender<()>) -> Result<(), TransportError> {
+    let backend = HidBackend::default();
+    let mut events = backend.watch()?;
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = tx.closed() => break,
+                event = events.next() => match event {
+                    Some(DeviceEvent::Connected(id)) => {
+                        if backend.query_devices(&id).await.is_ok_and(|mut devices| devices.any(|d| is_hidpp(&d))) {
+                            // Multiple HID collections can arrive for the same device.
+                            let _ = tx.try_send(());
+                        }
+                    }
+                    Some(DeviceEvent::Disconnected(_)) => {} // The active reader signals removal.
+                    None => break,
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
+pub struct NativeEnumerator {
+    devices: Vec<Device>,
+}
+
+impl NativeEnumerator {
     pub fn new() -> Result<Self, TransportError> {
-        let api = HidApi::new().map_err(|e| TransportError::Io(e.to_string()))?;
-        Ok(Self { api })
+        block_on(Self::discover())
     }
 
-    /// List all connected Logitech HID++ devices.
-    ///
-    /// Filters for Logitech VID and vendor-specific usage pages
-    /// (`0xFF43` or `0xFF00`) which carry HID++ protocol traffic.
+    pub async fn discover() -> Result<Self, TransportError> {
+        let backend = HidBackend::default();
+        let devices = backend.enumerate().await?.filter(is_hidpp).collect().await;
+        Ok(Self { devices })
+    }
+
     pub fn enumerate(&self) -> Vec<DeviceInfo> {
-        self.api
-            .device_list()
-            .filter(|dev| {
-                dev.vendor_id() == LOGITECH_VID
-                    && (dev.usage_page() == HIDPP_USAGE_PAGE_FF43
-                        || dev.usage_page() == HIDPP_USAGE_PAGE_FF00)
-            })
+        self.devices
+            .iter()
             .map(|dev| DeviceInfo {
-                vendor_id: dev.vendor_id(),
-                product_id: dev.product_id(),
-                name: dev.product_string().map(String::from),
-                path: dev.path().to_string_lossy().into_owned(),
+                vendor_id: dev.vendor_id,
+                product_id: dev.product_id,
+                name: (!dev.name.is_empty()).then(|| dev.name.clone()),
+                path: path(&dev.id),
             })
             .collect()
     }
 
-    /// Open a transport to a specific device by path.
-    pub fn open(&self, info: &DeviceInfo) -> Result<HidapiTransport, TransportError> {
-        let c_path = std::ffi::CString::new(info.path.as_bytes())
-            .map_err(|e| TransportError::Io(e.to_string()))?;
+    pub fn open(&self, info: &DeviceInfo) -> Result<NativeTransport, TransportError> {
+        block_on(self.connect(info))
+    }
 
+    pub async fn connect(&self, info: &DeviceInfo) -> Result<NativeTransport, TransportError> {
         let device = self
-            .api
-            .open_path(&c_path)
-            .map_err(|e| TransportError::Io(format!("failed to open {}: {e}", info.path)))?;
-
-        // Non-blocking mode — we poll with timeouts in the reader task.
-        device
-            .set_blocking_mode(false)
-            .map_err(|e| TransportError::Io(e.to_string()))?;
-
-        HidapiTransport::new(device)
+            .devices
+            .iter()
+            .find(|d| path(&d.id) == info.path)
+            .ok_or(TransportError::DeviceNotFound)?;
+        let (reader, writer) = device.open().await?;
+        Ok(NativeTransport::new(reader, writer, device.product_id))
     }
 }
 
-/// Pending request waiting for a matching response.
-struct PendingRequest {
-    feature_index: FeatureIndex,
-    function_id: FunctionId,
-    sw_id: SoftwareId,
-    response_tx: tokio::sync::oneshot::Sender<LongReport>,
+// The reader owns both senders. A read failure closes all subscriptions,
+// even when the session is still holding its transport.
+pub struct NativeTransport {
+    writer: Mutex<DeviceWriter>,
+    product_id: u16,
+    replies: broadcast::Receiver<LongReport>,
+    notifications: broadcast::Receiver<LongReport>,
+    reader: tokio::task::JoinHandle<()>,
 }
 
-impl PendingRequest {
-    /// Check if an incoming report matches this pending request.
-    fn matches(&self, report: &LongReport) -> bool {
-        report.feature_index() == self.feature_index
-            && report.function_id() == self.function_id
-            && report.sw_id() == self.sw_id
+impl Drop for NativeTransport {
+    fn drop(&mut self) {
+        self.reader.abort();
     }
 }
 
-/// Native HID transport using `hidapi`.
-///
-/// Spawns a background reader task that demuxes incoming reports:
-/// - Responses matching pending requests are routed to the requester.
-/// - Unsolicited notifications are broadcast to all subscribers.
-pub struct HidapiTransport {
-    device: Arc<Mutex<HidDevice>>,
-    pending_tx: mpsc::UnboundedSender<PendingRequest>,
-    notification_tx: broadcast::Sender<LongReport>,
-    _reader_handle: tokio::task::JoinHandle<()>,
-}
-
-impl HidapiTransport {
-    fn new(device: HidDevice) -> Result<Self, TransportError> {
-        let device = Arc::new(Mutex::new(device));
-        let (pending_tx, pending_rx) = mpsc::unbounded_channel();
-        let (notification_tx, _) = broadcast::channel(64);
-
-        let reader_handle = {
-            let device = Arc::clone(&device);
-            let notification_tx = notification_tx.clone();
-            tokio::spawn(Self::reader_loop(device, pending_rx, notification_tx))
-        };
-
-        Ok(Self {
-            device,
-            pending_tx,
-            notification_tx,
-            _reader_handle: reader_handle,
-        })
-    }
-
-    /// Background reader task. Reads HID reports and dispatches them.
-    async fn reader_loop(
-        device: Arc<Mutex<HidDevice>>,
-        mut pending_rx: mpsc::UnboundedReceiver<PendingRequest>,
-        notification_tx: broadcast::Sender<LongReport>,
-    ) {
-        let mut buf = [0u8; 64];
-        let mut pending: Vec<PendingRequest> = Vec::new();
-        let mut consecutive_errors: u32 = 0;
-        const MAX_CONSECUTIVE_ERRORS: u32 = 50; // ~2.5s of continuous errors
-
-        // Adaptive polling: start responsive, back off when idle to reduce
-        // CPU wakes and allow the system to sleep. Resets on any data.
-        let mut idle_polls: u32 = 0;
-        const ACTIVE_TIMEOUT_MS: i32 = 10;
-        const IDLE_TIMEOUT_MS: i32 = 100;
-        const IDLE_THRESHOLD: u32 = 50; // ~0.5s of no data before backing off
-
-        loop {
-            // Drain any newly registered pending requests.
-            // A new pending request means a response is expected — stay responsive.
-            while let Ok(req) = pending_rx.try_recv() {
-                pending.push(req);
-                idle_polls = 0;
-            }
-
-            let timeout = if !pending.is_empty() || idle_polls < IDLE_THRESHOLD {
-                ACTIVE_TIMEOUT_MS
-            } else {
-                IDLE_TIMEOUT_MS
-            };
-
-            // Try to read a report.
-            let read_result = {
-                let dev = device.lock().await;
-                dev.read_timeout(&mut buf, timeout)
-            };
-
-            match read_result {
-                Ok(0) => {
-                    // No data available.
-                    consecutive_errors = 0;
-                    idle_polls = idle_polls.saturating_add(1);
-                }
-                Ok(n) if n >= 4 => {
-                    consecutive_errors = 0;
-                    idle_polls = 0;
-                    // HID++ uses numbered reports (0x10, 0x11, 0x12). For numbered
-                    // reports, all platforms (macOS, Linux, Windows) include the
-                    // report ID as byte 0 in read(). We handle both 19-byte
-                    // (report ID stripped — possible on some hidapi builds) and
-                    // 20-byte (standard) reads defensively.
-                    let report_bytes = if n == 19 {
-                        // Report ID stripped — prepend it.
-                        let mut full = [0u8; 20];
-                        full[0] = REPORT_ID_LONG;
-                        full[1..20].copy_from_slice(&buf[..19]);
-                        full
-                    } else if n >= 20 && buf[0] == REPORT_ID_LONG {
-                        let mut full = [0u8; 20];
-                        full.copy_from_slice(&buf[..20]);
-                        full
-                    } else {
-                        // Unknown format. Skip.
-                        continue;
-                    };
-
-                    let Some(report) = LongReport::from_bytes(&report_bytes) else {
-                        continue;
-                    };
-
-                    // Check if this is an error response (feature_index == 0xFF).
-                    // Error responses match by the original feature index in byte 3.
-                    if report.is_error() {
-                        let orig_feature_index = FeatureIndex(report.as_bytes()[3]);
-                        if let Some(idx) = pending
-                            .iter()
-                            .position(|p| p.feature_index == orig_feature_index)
-                        {
-                            let req = pending.swap_remove(idx);
-                            let _ = req.response_tx.send(report);
-                            continue;
-                        }
-                    }
-
-                    // Try to match against pending requests.
-                    if let Some(idx) = pending.iter().position(|p| p.matches(&report)) {
-                        let req = pending.swap_remove(idx);
-                        let _ = req.response_tx.send(report);
-                    } else {
-                        // No match — this is a notification.
-                        let _ = notification_tx.send(report);
-                    }
-                }
-                Ok(_) => {
-                    // Too short to be a valid report.
-                }
-                Err(_) => {
-                    consecutive_errors += 1;
-                    if consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
-                        // Device likely disconnected. Exit the reader loop
-                        // so the broadcast channel closes and the daemon reconnects.
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            }
+impl NativeTransport {
+    fn new(
+        reader: impl AsyncHidRead + Send + 'static,
+        writer: DeviceWriter,
+        product_id: u16,
+    ) -> Self {
+        let (reply_tx, replies) = broadcast::channel(16);
+        let (notification_tx, notifications) = broadcast::channel(64);
+        let reader = tokio::spawn(read_reports(reader, reply_tx, notification_tx));
+        Self {
+            writer: Mutex::new(writer),
+            product_id,
+            replies,
+            notifications,
+            reader,
         }
     }
 
-    /// Send a request and wait for the matching response.
+    pub fn product_id(&self) -> u16 {
+        self.product_id
+    }
+
     pub async fn request(&self, report: &LongReport) -> Result<LongReport, TransportError> {
-        let (response_tx, response_rx) = tokio::sync::oneshot::channel();
-
-        // Register the pending request before sending.
-        let pending = PendingRequest {
-            feature_index: report.feature_index(),
-            function_id: report.function_id(),
-            sw_id: report.sw_id(),
-            response_tx,
-        };
-        self.pending_tx
-            .send(pending)
-            .map_err(|_| TransportError::Disconnected)?;
-
-        // Send the report.
-        self.send(report).await?;
-
-        // Wait for response with timeout.
-        match tokio::time::timeout(Duration::from_millis(RESPONSE_TIMEOUT_MS), response_rx).await {
-            Ok(Ok(response)) => Ok(response),
-            Ok(Err(_)) => Err(TransportError::Disconnected),
-            Err(_) => Err(TransportError::Timeout),
-        }
+        // Serialize transactions: two requests with the same header cannot
+        // be distinguished on the wire. Cancellation drops the subscription.
+        let mut writer = self.writer.lock().await;
+        transact(&mut *writer, &self.replies, report).await
     }
 
-    /// Send a report without waiting for a response.
     pub async fn send(&self, report: &LongReport) -> Result<(), TransportError> {
-        let dev = self.device.lock().await;
-        dev.write(report.as_ref())
-            .map_err(|e| TransportError::Io(format!("write failed: {e}")))?;
+        self.writer
+            .lock()
+            .await
+            .write_output_report(report.as_ref())
+            .await?;
         Ok(())
     }
 
-    /// Subscribe to unsolicited notifications from the device.
     pub fn subscribe(&self) -> broadcast::Receiver<LongReport> {
-        self.notification_tx.subscribe()
+        self.notifications.resubscribe()
+    }
+}
+
+async fn transact(
+    writer: &mut impl AsyncHidWrite,
+    replies: &broadcast::Receiver<LongReport>,
+    report: &LongReport,
+) -> Result<LongReport, TransportError> {
+    let mut replies = replies.resubscribe();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        writer.write_output_report(report.as_ref()).await?;
+        loop {
+            match replies.recv().await {
+                Ok(reply) if reply.matches_request(report) => return Ok(reply),
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Closed) => {
+                    return Err(TransportError::Disconnected);
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    return Err(TransportError::Io("response buffer overrun".into()));
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| TransportError::Timeout)?
+}
+
+async fn read_reports(
+    mut reader: impl AsyncHidRead,
+    replies: broadcast::Sender<LongReport>,
+    notifications: broadcast::Sender<LongReport>,
+) {
+    let mut buf = [0; 64];
+    while let Ok(n) = reader.read_input_report(&mut buf).await {
+        let report = match &buf[..n] {
+            [] => break,
+            [REPORT_ID_LONG, ..] if n >= 20 => LongReport::from_bytes(&buf[..20]),
+            // Some backends strip the report ID.
+            payload if n == 19 => {
+                let mut report = LongReport::new();
+                report.as_bytes_mut()[1..].copy_from_slice(payload);
+                Some(report)
+            }
+            _ => None,
+        };
+        if let Some(report) = report {
+            let target = if report.is_notification() {
+                &notifications
+            } else {
+                &replies
+            };
+            let _ = target.send(report);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct ImmediateReply(broadcast::Sender<LongReport>);
+
+    impl AsyncHidWrite for ImmediateReply {
+        async fn write_output_report(&mut self, bytes: &[u8]) -> async_hid::HidResult<()> {
+            let mut response = LongReport::new();
+            response.as_bytes_mut().copy_from_slice(bytes);
+            response.as_bytes_mut()[1] = 2;
+            let _ = self.0.send(response.clone());
+            response.as_bytes_mut()[1] = bytes[1];
+            response.as_bytes_mut()[4] = 42;
+            let _ = self.0.send(response);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn captures_immediate_reply_and_ignores_other_slots() -> Result<(), TransportError> {
+        let (tx, replies) = broadcast::channel(4);
+        let mut request = LongReport::new();
+        request.as_bytes_mut()[..4].copy_from_slice(&[0x11, 1, 5, 0x31]);
+        let _ = tx.send(request.clone());
+        let reply = transact(&mut ImmediateReply(tx), &replies, &request).await?;
+        assert_eq!(reply.params()[0], 42);
+        Ok(())
+    }
+
+    struct Input(std::vec::IntoIter<Vec<u8>>);
+
+    impl AsyncHidRead for Input {
+        async fn read_input_report(&mut self, buf: &mut [u8]) -> async_hid::HidResult<usize> {
+            let bytes = self.0.next().ok_or(HidError::Disconnected)?;
+            buf[..bytes.len()].copy_from_slice(&bytes);
+            Ok(bytes.len())
+        }
+    }
+
+    #[tokio::test]
+    async fn routes_reports_and_closes_subscribers_on_disconnect()
+    -> Result<(), broadcast::error::RecvError> {
+        let (reply_tx, mut replies) = broadcast::channel(2);
+        let (notification_tx, mut notifications) = broadcast::channel(2);
+        let mut reply = LongReport::new();
+        reply.as_bytes_mut()[..4].copy_from_slice(&[0x11, 0xff, 5, 0x31]);
+        let mut event = reply.clone();
+        event.as_bytes_mut()[3] = 0x30;
+        let input = Input(
+            vec![
+                vec![0x10; 7],
+                vec![0x12; 64],
+                reply.as_ref().to_vec(),
+                event.as_ref()[1..].to_vec(),
+            ]
+            .into_iter(),
+        );
+        read_reports(input, reply_tx, notification_tx).await;
+        assert_eq!(replies.recv().await?, reply);
+        assert_eq!(notifications.recv().await?, event);
+        assert_eq!(
+            replies.recv().await,
+            Err(broadcast::error::RecvError::Closed)
+        );
+        assert_eq!(
+            notifications.resubscribe().recv().await,
+            Err(broadcast::error::RecvError::Closed)
+        );
+        Ok(())
     }
 }

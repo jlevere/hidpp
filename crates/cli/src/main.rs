@@ -1,10 +1,12 @@
+mod info;
+
 use clap::{Parser, Subcommand};
 use hidpp::types::{ControlId, DeviceIndex};
-use hidpp_transport::native::HidapiEnumerator;
-use tracing::info;
+use hidpp_device::{Device, DeviceProfile};
+use hidpp_transport::native::NativeEnumerator;
 
 #[derive(Parser)]
-#[command(name = "hidpp", about = "HID++ 2.0 device configuration tool")]
+#[command(name = "hidpp", version, about = "HID++ 2.0 device configuration tool")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -15,8 +17,29 @@ struct Cli {
 
     /// Override device index (hex: FF for BLE, 01-06 for receiver slots).
     /// Auto-detected if not specified.
-    #[arg(long, global = true, value_parser = parse_device_index)]
+    #[arg(long, global = true)]
     device_index: Option<DeviceIndex>,
+}
+
+#[derive(Clone, clap::ValueEnum)]
+enum GetSetting {
+    Battery,
+    Dpi,
+    Smartshift,
+    Wheel,
+    Thumbwheel,
+    Host,
+    #[value(alias = "fw")]
+    Firmware,
+    Buttons,
+}
+
+#[derive(Clone, clap::ValueEnum)]
+enum SetSetting {
+    Dpi,
+    Smartshift,
+    Wheel,
+    Button,
 }
 
 #[derive(Subcommand)]
@@ -26,14 +49,10 @@ enum Command {
     /// Show device info, features, and current settings.
     Info,
     /// Get a device setting.
-    Get {
-        /// Setting: battery, dpi, smartshift, wheel, thumbwheel, host.
-        setting: String,
-    },
+    Get { setting: GetSetting },
     /// Set a device setting.
     Set {
-        /// Setting: dpi, smartshift, wheel.
-        setting: String,
+        setting: SetSetting,
         /// Value to set.
         value: String,
     },
@@ -49,6 +68,7 @@ enum Command {
         /// Feature ID in hex (e.g., 0x2110).
         feature: String,
         /// Function ID (0-15).
+        #[arg(value_parser = clap::value_parser!(u8).range(0..=15))]
         function: u8,
         /// Parameter bytes in hex (e.g., "01 32 53").
         #[arg(default_value = "")]
@@ -65,16 +85,17 @@ async fn main() -> anyhow::Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(&cli.log_level)),
         )
+        .with_writer(std::io::stderr)
         .with_target(false)
         .with_level(true)
         .init();
 
     let idx = cli.device_index;
     match cli.command {
-        Command::List => cmd_list()?,
-        Command::Info => cmd_info(idx).await?,
-        Command::Get { setting } => cmd_get(idx, &setting).await?,
-        Command::Set { setting, value } => cmd_set(idx, &setting, &value).await?,
+        Command::List => cmd_list().await?,
+        Command::Info => info::show(&Device::open_first(idx).await?).await,
+        Command::Get { setting } => cmd_get(idx, setting).await?,
+        Command::Set { setting, value } => cmd_set(idx, setting, &value).await?,
         Command::Export => cmd_export(idx).await?,
         Command::Import { file } => cmd_import(idx, &file).await?,
         Command::Raw {
@@ -87,14 +108,8 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn parse_device_index(s: &str) -> Result<DeviceIndex, String> {
-    let val = u8::from_str_radix(s.trim_start_matches("0x").trim_start_matches("0X"), 16)
-        .map_err(|e| format!("invalid hex device index: {e}"))?;
-    Ok(DeviceIndex(val))
-}
-
-fn cmd_list() -> anyhow::Result<()> {
-    let enumerator = HidapiEnumerator::new()?;
+async fn cmd_list() -> anyhow::Result<()> {
+    let enumerator = NativeEnumerator::discover().await?;
     let devices = enumerator.enumerate();
 
     if devices.is_empty() {
@@ -110,234 +125,46 @@ fn cmd_list() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Open the first available HID++ device, auto-detecting the device index.
-async fn open_first_device(
-    index_override: Option<DeviceIndex>,
-) -> anyhow::Result<hidpp_device::Device> {
-    let enumerator = HidapiEnumerator::new()?;
-    let devices = enumerator.enumerate();
-
-    let dev_info = devices
-        .first()
-        .ok_or_else(|| anyhow::anyhow!("No HID++ devices found"))?;
-
-    let transport = enumerator.open(dev_info)?;
-
-    let device_index = match index_override {
-        Some(idx) => {
-            info!("using device index override: 0x{:02X}", idx.0);
-            idx
-        }
-        None => {
-            let idx = hidpp_device::Device::probe_device_index(&transport).await?;
-            info!("auto-detected device index: 0x{:02X}", idx.0);
-            idx
-        }
-    };
-
-    let device = hidpp_device::Device::open(transport, device_index).await?;
-    Ok(device)
-}
-
-async fn cmd_info(idx: Option<DeviceIndex>) -> anyhow::Result<()> {
-    let device = open_first_device(idx).await?;
-
-    println!("Device:   {}", device.name());
-    if let Some(dtype) = device.device_type() {
-        println!("Type:     {dtype:?}");
-    }
-    let (major, minor) = device.protocol_version();
-    println!("Protocol: HID++ {major}.{minor}");
-    println!("Features: {}", device.features().count());
-    println!();
-
-    // Print features table.
-    for feature in device.features() {
-        let name = hidpp::feature_id::feature_name(feature.id).unwrap_or("-");
-        let flags = if feature
-            .flags
-            .contains(hidpp::types::FeatureFlags::ENGINEERING_HIDDEN)
-        {
-            " [hidden]"
-        } else {
-            ""
-        };
-        println!(
-            "  [{:02X}] {:<8} {:<30} v{}{flags}",
-            feature.index.0,
-            format!("{}", feature.id),
-            name,
-            feature.version,
-        );
-    }
-    println!();
-
-    // Print current settings.
-    if device.supports(hidpp::feature_id::UNIFIED_BATTERY) {
-        match device.battery_status().await {
-            Ok(s) => println!(
-                "Battery:     {}% ({:?}, {:?})",
-                s.percentage, s.level, s.charging
-            ),
-            Err(e) => println!("Battery:     error ({e})"),
-        }
-    }
-
-    if device.supports(hidpp::feature_id::ADJUSTABLE_DPI) {
-        match device.dpi_get().await {
-            Ok(dpi) => println!("DPI:         {dpi}"),
-            Err(e) => println!("DPI:         error ({e})"),
-        }
-    }
-
-    if device.has_smart_shift() {
-        match device.smart_shift_get().await {
-            Ok(s) => println!(
-                "SmartShift:  {:?} (auto_disengage={}, torque={})",
-                s.mode, s.auto_disengage, s.tunable_torque,
-            ),
-            Err(e) => println!("SmartShift:  error ({e})"),
-        }
-    }
-
-    if device.supports(hidpp::feature_id::HIRES_WHEEL) {
-        match device.hires_wheel_get_mode().await {
-            Ok(m) => println!(
-                "Wheel:       hires={}, inverted={}",
-                m.high_resolution, m.inverted,
-            ),
-            Err(e) => println!("Wheel:       error ({e})"),
-        }
-    }
-
-    if device.supports(hidpp::feature_id::THUMBWHEEL) {
-        match device.thumbwheel_get_status().await {
-            Ok(s) => println!(
-                "Thumbwheel:  {:?}, inverted={}",
-                s.reporting_mode, s.inverted,
-            ),
-            Err(e) => println!("Thumbwheel:  error ({e})"),
-        }
-    }
-
-    if device.supports(hidpp::feature_id::DEVICE_FRIENDLY_NAME) {
-        match device.friendly_name().await {
-            Ok(name) => println!("BT Name:     {name}"),
-            Err(e) => println!("BT Name:     error ({e})"),
-        }
-    }
-
-    if device.supports(hidpp::feature_id::CHANGE_HOST) {
-        match device.host_info().await {
-            Ok(h) => {
-                println!(
-                    "Easy-Switch: host {} of {}",
-                    h.current_host + 1,
-                    h.num_hosts
-                );
-                // Show OS for each host slot.
-                if device.supports(hidpp::feature_id::HOSTS_INFOS) {
-                    for i in 0..h.num_hosts {
-                        if let Ok(os) = device.host_os_version(i).await {
-                            let marker = if i == h.current_host { "→" } else { " " };
-                            println!(
-                                "  {marker} Slot {}: {:?} v{}.{}",
-                                i + 1,
-                                os.os_type,
-                                os.version_major,
-                                os.version_minor,
-                            );
-                        }
-                    }
-                }
-            }
-            Err(e) => println!("Easy-Switch: error ({e})"),
-        }
-    }
-
-    if device.supports(hidpp::feature_id::WIRELESS_STATUS) {
-        match device.wireless_status().await {
-            Ok(ws) => println!("Wireless:    {:?}", ws.status),
-            Err(e) => println!("Wireless:    error ({e})"),
-        }
-    }
-
-    if device.supports(hidpp::feature_id::FIRMWARE_INFO) {
-        match device.firmware_info().await {
-            Ok(entities) => {
-                for e in &entities {
-                    println!(
-                        "Firmware:    {} {:?} v{:02X}.{:02X} build {}",
-                        e.name, e.entity_type, e.version_major, e.version_minor, e.build,
-                    );
-                }
-            }
-            Err(e) => println!("Firmware:    error ({e})"),
-        }
-    }
-
-    if device.supports(hidpp::feature_id::SPECIAL_KEYS_V4) {
-        match device.special_keys_list().await {
-            Ok(controls) => {
-                println!("Buttons:     {} remappable", controls.len());
-                for c in &controls {
-                    let name = hidpp_device::DeviceProfile::by_pid("b034")
-                        .and_then(|p| p.button_name(c.cid.0))
-                        .unwrap_or("?");
-                    let flags = if c.is_divertable() { "divertable" } else { "" };
-                    println!(
-                        "  CID {:>3} (0x{:04X}) → TID {:>3}  {:<15} {}",
-                        c.cid.0, c.cid.0, c.tid.0, name, flags,
-                    );
-                }
-            }
-            Err(e) => println!("Buttons:     error ({e})"),
-        }
-    }
-
-    Ok(())
-}
-
-async fn cmd_get(idx: Option<DeviceIndex>, setting: &str) -> anyhow::Result<()> {
-    let device = open_first_device(idx).await?;
+async fn cmd_get(idx: Option<DeviceIndex>, setting: GetSetting) -> anyhow::Result<()> {
+    let device = Device::open_first(idx).await?;
 
     match setting {
-        "battery" => {
+        GetSetting::Battery => {
             let s = device.battery_status().await?;
             println!(
                 "{}% | {:?} | {:?} | external_power={}",
                 s.percentage, s.level, s.charging, s.external_power
             );
         }
-        "dpi" => {
+        GetSetting::Dpi => {
             println!("{}", device.dpi_get().await?);
         }
-        "smartshift" => {
+        GetSetting::Smartshift => {
             let s = device.smart_shift_get().await?;
             println!(
                 "mode={:?} auto_disengage={} torque={}",
                 s.mode, s.auto_disengage, s.tunable_torque
             );
         }
-        "wheel" => {
+        GetSetting::Wheel => {
             let m = device.hires_wheel_get_mode().await?;
             println!(
                 "hires={} inverted={} diverted={}",
                 m.high_resolution, m.inverted, m.diverted
             );
         }
-        "thumbwheel" => {
+        GetSetting::Thumbwheel => {
             let s = device.thumbwheel_get_status().await?;
             println!(
                 "mode={:?} inverted={} diverted={}",
                 s.reporting_mode, s.inverted, s.diverted
             );
         }
-        "host" => {
+        GetSetting::Host => {
             let h = device.host_info().await?;
             println!("host {} of {}", h.current_host + 1, h.num_hosts);
         }
-        "firmware" | "fw" => {
+        GetSetting::Firmware => {
             let entities = device.firmware_info().await?;
             for e in &entities {
                 println!(
@@ -346,10 +173,10 @@ async fn cmd_get(idx: Option<DeviceIndex>, setting: &str) -> anyhow::Result<()> 
                 );
             }
         }
-        "buttons" => {
+        GetSetting::Buttons => {
             let controls = device.special_keys_list().await?;
             for c in &controls {
-                let name = hidpp_device::DeviceProfile::by_pid("b034")
+                let name = DeviceProfile::by_pid(&format!("{:04x}", device.product_id()))
                     .and_then(|p| p.button_name(c.cid.0))
                     .unwrap_or("?");
                 // Also read current reporting state.
@@ -389,26 +216,21 @@ async fn cmd_get(idx: Option<DeviceIndex>, setting: &str) -> anyhow::Result<()> 
                 );
             }
         }
-        other => {
-            anyhow::bail!(
-                "Unknown setting: {other}\nAvailable: battery, dpi, smartshift, wheel, thumbwheel, host, firmware, buttons"
-            );
-        }
     }
 
     Ok(())
 }
 
-async fn cmd_set(idx: Option<DeviceIndex>, setting: &str, value: &str) -> anyhow::Result<()> {
-    let device = open_first_device(idx).await?;
+async fn cmd_set(idx: Option<DeviceIndex>, setting: SetSetting, value: &str) -> anyhow::Result<()> {
+    let device = Device::open_first(idx).await?;
 
     match setting {
-        "dpi" => {
+        SetSetting::Dpi => {
             let dpi: u16 = value.parse()?;
             let applied = device.dpi_set(dpi).await?;
             println!("DPI set to {applied}");
         }
-        "smartshift" => {
+        SetSetting::Smartshift => {
             let mut state = device.smart_shift_get().await?;
             match value {
                 "free" | "freespin" => {
@@ -425,7 +247,7 @@ async fn cmd_set(idx: Option<DeviceIndex>, setting: &str, value: &str) -> anyhow
                 applied.mode, applied.auto_disengage, applied.tunable_torque,
             );
         }
-        "button" => {
+        SetSetting::Button => {
             // Format: "CID:action" e.g. "82:divert" or "195:remap:82" or "82:default"
             let parts: Vec<&str> = value.split(':').collect();
             let cid: u16 = parts
@@ -437,13 +259,13 @@ async fn cmd_set(idx: Option<DeviceIndex>, setting: &str, value: &str) -> anyhow
             match action {
                 "divert" => {
                     let result = device
-                        .special_key_set_reporting(ControlId(cid), 0x01, ControlId(0), 0)
+                        .special_key_set_reporting(ControlId(cid), 0x03, ControlId(0), 0)
                         .await?;
                     println!("CID {cid}: diverted={}", result.is_diverted());
                 }
-                "undivide" | "default" => {
+                "undivert" | "undivide" | "default" => {
                     let result = device
-                        .special_key_set_reporting(ControlId(cid), 0x00, ControlId(0), 0)
+                        .special_key_set_reporting(ControlId(cid), 0x02, ControlId(cid), 0)
                         .await?;
                     println!("CID {cid}: diverted={}", result.is_diverted());
                 }
@@ -453,14 +275,14 @@ async fn cmd_set(idx: Option<DeviceIndex>, setting: &str, value: &str) -> anyhow
                         .ok_or_else(|| anyhow::anyhow!("usage: button CID:remap:TARGET_CID"))?
                         .parse()?;
                     let result = device
-                        .special_key_set_reporting(ControlId(cid), 0x00, ControlId(target), 0)
+                        .special_key_set_reporting(ControlId(cid), 0x02, ControlId(target), 0)
                         .await?;
                     println!("CID {cid}: remapped to CID {}", result.remapped_cid.0);
                 }
                 _ => anyhow::bail!("button actions: divert, default, remap:CID"),
             }
         }
-        "wheel" => {
+        SetSetting::Wheel => {
             let mut mode = device.hires_wheel_get_mode().await?;
             match value {
                 "hires" => mode.high_resolution = true,
@@ -474,16 +296,13 @@ async fn cmd_set(idx: Option<DeviceIndex>, setting: &str, value: &str) -> anyhow
                 applied.high_resolution, applied.inverted
             );
         }
-        other => {
-            anyhow::bail!("Unknown setting: {other}\nAvailable: dpi, smartshift, wheel");
-        }
     }
 
     Ok(())
 }
 
 async fn cmd_export(idx: Option<DeviceIndex>) -> anyhow::Result<()> {
-    let device = open_first_device(idx).await?;
+    let device = Device::open_first(idx).await?;
     let config = device.export_config().await?;
     let toml_str = config
         .to_toml()
@@ -505,7 +324,7 @@ async fn cmd_import(idx: Option<DeviceIndex>, file: &str) -> anyhow::Result<()> 
     let config = hidpp_device::DeviceConfig::from_toml(&toml_str)
         .map_err(|e| anyhow::anyhow!("TOML parse error: {e}"))?;
 
-    let device = open_first_device(idx).await?;
+    let device = Device::open_first(idx).await?;
     device.import_config(&config).await?;
     println!("Config applied.");
     Ok(())
@@ -517,9 +336,12 @@ async fn cmd_raw(
     function: u8,
     params_hex: &str,
 ) -> anyhow::Result<()> {
-    let device = open_first_device(idx).await?;
-
-    let feature_id = u16::from_str_radix(feature_hex.trim_start_matches("0x"), 16)?;
+    let feature_id = u16::from_str_radix(
+        feature_hex
+            .trim_start_matches("0x")
+            .trim_start_matches("0X"),
+        16,
+    )?;
     let feature = hidpp::types::FeatureId(feature_id);
 
     let params: Vec<u8> = if params_hex.is_empty() {
@@ -527,10 +349,15 @@ async fn cmd_raw(
     } else {
         params_hex
             .split_whitespace()
-            .map(|s| u8::from_str_radix(s.trim_start_matches("0x"), 16))
+            .map(|s| u8::from_str_radix(s.trim_start_matches("0x").trim_start_matches("0X"), 16))
             .collect::<Result<Vec<_>, _>>()?
     };
 
+    anyhow::ensure!(
+        params.len() <= 16,
+        "raw request accepts at most 16 parameter bytes"
+    );
+    let device = Device::open_first(idx).await?;
     let resp = device.raw_request(feature, function, &params).await?;
 
     let name = hidpp::feature_id::feature_name(feature).unwrap_or("?");
@@ -542,4 +369,29 @@ async fn cmd_raw(
     println!();
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_legacy_firmware_alias_and_hex_index() -> Result<(), clap::Error> {
+        let cli = Cli::try_parse_from(["hidpp", "get", "fw", "--device-index", "FF"])?;
+        assert_eq!(cli.device_index, Some(DeviceIndex(0xff)));
+        assert!(matches!(
+            cli.command,
+            Command::Get {
+                setting: GetSetting::Firmware
+            }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_commands_before_opening_hardware() {
+        assert!(Cli::try_parse_from(["hidpp", "raw", "0x2110", "16"]).is_err());
+        assert!(Cli::try_parse_from(["hidpp", "set", "unknown", "0"]).is_err());
+        assert!(Cli::try_parse_from(["hidpp", "--device-index", "100", "list"]).is_err());
+    }
 }

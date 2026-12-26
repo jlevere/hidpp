@@ -58,6 +58,20 @@ pub struct HostSection {
     pub count: u8,
 }
 
+impl From<hidpp::features::smart_shift::SmartShiftState> for SmartShiftSection {
+    fn from(state: hidpp::features::smart_shift::SmartShiftState) -> Self {
+        use hidpp::features::smart_shift::WheelMode;
+        Self {
+            mode: match state.mode {
+                WheelMode::FreeScroll => "freespin".into(),
+                WheelMode::Ratchet => "ratchet".into(),
+            },
+            auto_disengage: state.auto_disengage,
+            torque: state.tunable_torque,
+        }
+    }
+}
+
 impl DeviceConfig {
     /// Serialize to TOML string.
     pub fn to_toml(&self) -> Result<String, toml::ser::Error> {

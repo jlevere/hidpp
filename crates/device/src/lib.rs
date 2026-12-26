@@ -1,7 +1,9 @@
-mod config;
+pub mod config;
+#[cfg(not(target_arch = "wasm32"))]
 mod device;
 pub mod profile;
 
 pub use config::DeviceConfig;
-pub use device::Device;
+#[cfg(not(target_arch = "wasm32"))]
+pub use device::{Device, DeviceError};
 pub use profile::DeviceProfile;
