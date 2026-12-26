@@ -1047,7 +1047,7 @@ checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
 name = "hidpp"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "bitflags 2.13.2",
  "serde",
@@ -1056,7 +1056,7 @@ dependencies = [
 
 [[package]]
 name = "hidpp-cli"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1070,7 +1070,7 @@ dependencies = [
 
 [[package]]
 name = "hidpp-client"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "futures",
  "hidpp",
@@ -1081,7 +1081,7 @@ dependencies = [
 
 [[package]]
 name = "hidpp-core"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "hidpp",
  "serde",
@@ -1091,7 +1091,7 @@ dependencies = [
 
 [[package]]
 name = "hidpp-daemon"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "block2",
@@ -1118,7 +1118,7 @@ dependencies = [
 
 [[package]]
 name = "hidpp-desktop"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1134,7 +1134,7 @@ dependencies = [
 
 [[package]]
 name = "hidpp-device"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "hidpp",
  "hidpp-core",
@@ -1146,7 +1146,7 @@ dependencies = [
 
 [[package]]
 name = "hidpp-ipc"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "hidpp",
  "rustix",
@@ -1159,7 +1159,7 @@ dependencies = [
 
 [[package]]
 name = "hidpp-transport"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "async-hid",
  "async-trait",
@@ -1172,7 +1172,7 @@ dependencies = [
 
 [[package]]
 name = "hidpp-web"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "futures-channel",
  "futures-lite",
