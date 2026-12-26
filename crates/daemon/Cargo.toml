@@ -8,40 +8,34 @@ license.workspace = true
 [[bin]]
 name = "hidppd"
 path = "src/main.rs"
+required-features = ["desktop"]
+
+[features]
+default = ["desktop"]
+desktop = ["dep:tao", "dep:tray-icon", "dep:muda", "dep:clap", "dep:tracing-subscriber", "dep:tracing-oslog"]
 
 [dependencies]
 hidpp = { workspace = true }
 hidpp-transport = { workspace = true }
 hidpp-device = { workspace = true }
-clap = { workspace = true }
+clap = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["signal"] }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
-tracing-oslog = "0.3"
+tracing-subscriber = { workspace = true, optional = true }
 serde = { workspace = true }
 toml = { workspace = true }
 anyhow = { workspace = true }
 enigo = { workspace = true }
-tao = { workspace = true }
-tray-icon = { workspace = true }
-muda = { workspace = true }
+tao = { workspace = true, optional = true }
+tray-icon = { workspace = true, optional = true }
+muda = { workspace = true, optional = true }
 
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2-core-foundation = "0.3"
+objc2-io-kit = "0.3"
+tracing-oslog = { version = "0.3", optional = true }
 
-[lints.rust]
-unsafe_code = "deny"
-
-[lints.clippy]
-correctness = { level = "deny", priority = -1 }
-suspicious = { level = "warn", priority = -1 }
-style = { level = "warn", priority = -1 }
-complexity = { level = "warn", priority = -1 }
-perf = { level = "warn", priority = -1 }
-panic = "deny"
-unimplemented = "deny"
-todo = "deny"
-unreachable = "deny"
-# Daemon boundary: expect/unwrap OK with anyhow.
-unwrap_used = "allow"
-expect_used = "allow"
+[lints]
+workspace = true

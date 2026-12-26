@@ -15,13 +15,21 @@ pub enum DaemonEvent {
     ActionExecuted {
         description: String,
     },
-    Error(String),
-    /// The daemon thread has exited — the event loop should exit too.
-    Shutdown,
+    Error(Problem),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Problem {
+    Config,
+    NoDevice,
+    Timeout,
+    InputMonitoring,
+    Accessibility,
+    Connection,
 }
 
 /// Commands sent from the tray UI to the background daemon thread.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DaemonCommand {
     Reconnect,
     Shutdown,

@@ -1,5 +1,3 @@
-use std::sync::Mutex;
-
 use enigo::{Direction, Enigo, Key, Keyboard as _, Settings};
 use tracing::{error, info, warn};
 
@@ -16,115 +14,99 @@ pub enum ActionOutcome {
     Failed,
 }
 
-/// Global enigo instance. Initialized lazily on first use.
-static ENIGO: Mutex<Option<Enigo>> = Mutex::new(None);
-
-/// Whether init has been attempted and failed (don't retry automatically).
-static INIT_FAILED: Mutex<bool> = Mutex::new(false);
-
-/// Try to initialize enigo. Returns false if Accessibility isn't granted.
-/// Only attempts initialization once — if it fails, stops retrying to avoid
-/// spamming the macOS permission prompt. Call `retry_init()` to try again
-/// after the user grants permission.
-pub fn ensure_init() -> bool {
-    let mut guard = ENIGO.lock().unwrap();
-    if guard.is_some() {
-        return true;
-    }
-
-    // Don't retry if we already failed — avoids spamming the permission dialog.
-    if *INIT_FAILED.lock().unwrap() {
-        return false;
-    }
-
-    match Enigo::new(&Settings {
-        release_keys_when_dropped: true,
-        open_prompt_to_get_permissions: false, // Don't trigger macOS prompt repeatedly.
-        ..Settings::default()
-    }) {
-        Ok(enigo) => {
-            *guard = Some(enigo);
-            info!("input injection initialized");
-            true
-        }
-        Err(e) => {
-            warn!("input backend not ready: {e}");
-            *INIT_FAILED.lock().unwrap() = true;
-            false
-        }
-    }
+#[derive(Default)]
+pub enum Input {
+    #[default]
+    Uninitialized,
+    Unavailable,
+    Ready(Box<Enigo>),
 }
 
-/// Reset the init-failed flag so the next action will retry.
-/// Called when the user clicks Reconnect or grants permission.
-pub fn retry_init() {
-    *INIT_FAILED.lock().unwrap() = false;
-}
+impl Input {
+    pub fn initialize(&mut self) -> bool {
+        if matches!(self, Self::Uninitialized) {
+            *self = match Enigo::new(&Settings {
+                release_keys_when_dropped: true,
+                open_prompt_to_get_permissions: false,
+                ..Settings::default()
+            }) {
+                Ok(enigo) => {
+                    info!("input injection initialized");
+                    Self::Ready(Box::new(enigo))
+                }
+                Err(e) => {
+                    warn!("input backend not ready: {e}");
+                    Self::Unavailable
+                }
+            };
+        }
+        matches!(self, Self::Ready(_))
+    }
 
-/// Execute an action. Initializes enigo lazily if needed.
-pub fn execute(action: &Action) -> ActionOutcome {
-    match action {
-        Action::Keystroke(keys) => execute_keystroke(keys),
-        Action::Explicit(ExplicitAction::Keystroke { keys }) => execute_keystroke(keys),
-        Action::Explicit(ExplicitAction::Command { run }) => {
-            execute_command(run);
-            ActionOutcome::Executed
+    pub fn permissions_changed(&mut self) {
+        if matches!(self, Self::Unavailable) {
+            *self = Self::Uninitialized;
         }
     }
-}
 
-/// Parse and execute a keystroke string like "ctrl+shift+left".
-fn execute_keystroke(keystroke: &str) -> ActionOutcome {
-    let parts: Vec<&str> = keystroke.split('+').map(str::trim).collect();
-    if parts.is_empty() {
-        return ActionOutcome::Failed;
-    }
-
-    let (modifier_strs, main_str) = parts.split_at(parts.len() - 1);
-    let modifiers: Vec<Key> = modifier_strs.iter().filter_map(|s| parse_key(s)).collect();
-
-    let Some(main_key) = main_str.first().and_then(|s| parse_key(s)) else {
-        error!("unknown key in keystroke: {keystroke}");
-        return ActionOutcome::Failed;
-    };
-
-    if !ensure_init() {
-        return ActionOutcome::PermissionDenied;
-    }
-
-    let mut guard = ENIGO.lock().unwrap();
-    let Some(enigo) = guard.as_mut() else {
-        return ActionOutcome::Failed;
-    };
-
-    // Press modifiers, click main key, release modifiers in reverse.
-    for m in &modifiers {
-        if let Err(e) = enigo.key(*m, Direction::Press) {
-            error!("key press failed: {e}");
+    pub fn execute(&mut self, action: &Action) -> ActionOutcome {
+        let keys = match action {
+            Action::Keystroke(keys) | Action::Explicit(ExplicitAction::Keystroke { keys }) => keys,
+            Action::Explicit(ExplicitAction::Command { run }) => return execute_command(run),
+        };
+        let Some((modifiers, key)) = parse_shortcut(keys) else {
+            error!("invalid shortcut: {keys}");
             return ActionOutcome::Failed;
-        }
+        };
+        let Self::Ready(enigo) = self else {
+            return ActionOutcome::PermissionDenied;
+        };
+        send_shortcut(&modifiers, key, |key, direction| enigo.key(key, direction))
     }
+}
 
-    if let Err(e) = enigo.key(main_key, Direction::Click) {
-        error!("key click failed: {e}");
-        // Still release pressed modifiers before returning.
-        for m in modifiers.iter().rev() {
-            let _ = enigo.key(*m, Direction::Release);
-        }
-        return ActionOutcome::Failed;
+fn parse_shortcut(keys: &str) -> Option<(Vec<Key>, Key)> {
+    let mut parts = keys.split('+').map(str::trim);
+    let key = parse_key(parts.next_back()?)?;
+    let modifiers = parts.map(parse_key).collect::<Option<Vec<_>>>()?;
+    Some((modifiers, key))
+}
+
+fn send_shortcut<E: std::fmt::Display>(
+    modifiers: &[Key],
+    key: Key,
+    mut send: impl FnMut(Key, Direction) -> Result<(), E>,
+) -> ActionOutcome {
+    let mut pressed = 0;
+    let result = modifiers
+        .iter()
+        .try_for_each(|&modifier| {
+            send(modifier, Direction::Press)?;
+            pressed += 1;
+            Ok(())
+        })
+        .and_then(|()| send(key, Direction::Click));
+    let mut failed = false;
+    if let Err(e) = result {
+        error!("shortcut failed: {e}");
+        failed = true;
     }
-
-    for m in modifiers.iter().rev() {
-        if let Err(e) = enigo.key(*m, Direction::Release) {
+    // Unwind only successful presses, including after a partial failure.
+    for &modifier in modifiers[..pressed].iter().rev() {
+        if let Err(e) = send(modifier, Direction::Release) {
             error!("key release failed: {e}");
+            failed = true;
         }
     }
-
-    ActionOutcome::Executed
+    if failed {
+        ActionOutcome::Failed
+    } else {
+        ActionOutcome::Executed
+    }
 }
 
 /// Run a shell command in the background. Reaps the child on a separate thread.
-fn execute_command(cmd: &str) {
+fn execute_command(cmd: &str) -> ActionOutcome {
     #[cfg(unix)]
     let result = std::process::Command::new("sh").args(["-c", cmd]).spawn();
 
@@ -136,8 +118,12 @@ fn execute_command(cmd: &str) {
             std::thread::spawn(move || {
                 let _ = child.wait();
             });
+            ActionOutcome::Executed
         }
-        Err(e) => error!("command failed: {e}"),
+        Err(e) => {
+            error!("command failed: {e}");
+            ActionOutcome::Failed
+        }
     }
 }
 
@@ -217,6 +203,35 @@ fn parse_key(name: &str) -> Option<Key> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_shortcuts_do_not_fall_back_to_plain_keys() {
+        assert!(parse_shortcut("crtl+q").is_none());
+        assert!(parse_shortcut("alt++a").is_none());
+        assert!(parse_shortcut("ctrl + shift + a").is_some());
+    }
+
+    #[test]
+    fn partial_press_failure_releases_prior_modifiers() {
+        let mut events = Vec::new();
+        let outcome = send_shortcut(&[Key::Control, Key::Alt], Key::Tab, |key, dir| {
+            events.push((key, dir));
+            if key == Key::Alt {
+                Err("press failed")
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(outcome, ActionOutcome::Failed);
+        assert_eq!(
+            events,
+            [
+                (Key::Control, Direction::Press),
+                (Key::Alt, Direction::Press),
+                (Key::Control, Direction::Release)
+            ]
+        );
+    }
 
     #[test]
     fn parse_modifiers() {

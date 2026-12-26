@@ -152,27 +152,26 @@ pub fn default_config_path() -> PathBuf {
 fn parse(content: &str) -> anyhow::Result<Config> {
     let raw: RawConfig = toml::from_str(content)?;
 
-    let buttons: HashMap<u16, Action> = raw
-        .buttons
-        .into_iter()
-        .map(|(k, v)| {
-            let cid: u16 = k
+    fn parse_cids<T>(entries: HashMap<String, T>) -> anyhow::Result<HashMap<u16, T>> {
+        let mut result = HashMap::with_capacity(entries.len());
+        for (key, value) in entries {
+            let cid: u16 = key
                 .parse()
-                .map_err(|_| anyhow::anyhow!("invalid button CID: {k}"))?;
-            Ok((cid, v))
-        })
-        .collect::<anyhow::Result<_>>()?;
+                .map_err(|_| anyhow::anyhow!("invalid CID: {key}"))?;
+            anyhow::ensure!(cid != 0, "zero terminates the button list");
+            anyhow::ensure!(result.insert(cid, value).is_none(), "duplicate CID: {cid}");
+        }
+        Ok(result)
+    }
 
-    let gestures: HashMap<u16, GestureConfig> = raw
-        .gestures
-        .into_iter()
-        .map(|(k, v)| {
-            let cid: u16 = k
-                .parse()
-                .map_err(|_| anyhow::anyhow!("invalid gesture CID: {k}"))?;
-            Ok((cid, v))
-        })
-        .collect::<anyhow::Result<_>>()?;
+    let buttons = parse_cids(raw.buttons)?;
+    let gestures = parse_cids(raw.gestures)?;
+    for (cid, gesture) in &gestures {
+        anyhow::ensure!(
+            gesture.threshold > 0,
+            "gesture {cid} needs a positive threshold"
+        );
+    }
 
     // Validate: no CID in both buttons and gestures.
     for cid in buttons.keys() {
@@ -184,6 +183,21 @@ fn parse(content: &str) -> anyhow::Result<Config> {
     }
 
     Ok(Config { buttons, gestures })
+}
+
+pub fn create_default(path: &Path) -> std::io::Result<bool> {
+    use std::io::{ErrorKind, Write};
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::File::create_new(path) {
+        Ok(mut file) => {
+            file.write_all(SAMPLE_CONFIG.as_bytes())?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Load config from a TOML file. Returns default config if file doesn't exist.
@@ -206,7 +220,20 @@ pub fn load(path: &Path) -> anyhow::Result<Config> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
+    #[test]
+    fn rejects_ambiguous_controls_and_invalid_thresholds() {
+        for input in [
+            "[buttons]\n0='a'",
+            "[buttons]\n83='a'\n083='b'",
+            "[gestures.195]\nthreshold=0",
+            "[buttons]\n83='a'\n[gestures.83]\ntap='b'",
+        ] {
+            assert!(parse(input).is_err(), "{input}");
+        }
+    }
+
     use super::*;
 
     #[test]

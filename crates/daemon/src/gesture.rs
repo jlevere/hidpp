@@ -33,6 +33,7 @@ pub enum GestureResult {
 }
 
 /// State of an in-flight gesture for a single button.
+#[derive(Default)]
 struct ActiveGesture {
     /// Accumulated X displacement (positive = right).
     dx: i32,
@@ -50,6 +51,7 @@ struct ActiveGesture {
 #[derive(Default)]
 pub struct GestureTracker {
     active: HashMap<u16, ActiveGesture>,
+    held: Vec<u16>,
 }
 
 impl GestureTracker {
@@ -57,17 +59,41 @@ impl GestureTracker {
         Self::default()
     }
 
+    // Firmware reports the complete set of held controls on every change.
+    pub fn update_buttons(&mut self, params: &[u8]) -> (Vec<u16>, Vec<u16>) {
+        let mut held = Vec::new();
+        for &bytes in params.as_chunks::<2>().0 {
+            let cid = u16::from_be_bytes(bytes);
+            if cid == 0 {
+                break;
+            }
+            if !held.contains(&cid) {
+                held.push(cid);
+            }
+        }
+        let released = self
+            .held
+            .iter()
+            .copied()
+            .filter(|cid| !held.contains(cid))
+            .collect();
+        let pressed = held
+            .iter()
+            .copied()
+            .filter(|cid| !self.held.contains(cid))
+            .collect();
+        self.held = held;
+        (released, pressed)
+    }
+
+    pub fn is_active(&self) -> bool {
+        !self.active.is_empty()
+    }
+
     /// Called when a gesture-configured button is pressed.
     pub fn button_pressed(&mut self, cid: u16) {
         debug!(cid, "gesture tracker: started tracking");
-        self.active.insert(
-            cid,
-            ActiveGesture {
-                dx: 0,
-                dy: 0,
-                first_xy_discarded: false,
-            },
-        );
+        self.active.entry(cid).or_default();
     }
 
     /// Called when a gesture-configured button is released.
@@ -75,8 +101,8 @@ impl GestureTracker {
     pub fn button_released(&mut self, cid: u16, threshold: i32) -> Option<GestureResult> {
         let gesture = self.active.remove(&cid)?;
 
-        let abs_dx = gesture.dx.abs();
-        let abs_dy = gesture.dy.abs();
+        let abs_dx = gesture.dx.saturating_abs();
+        let abs_dy = gesture.dy.saturating_abs();
         let magnitude = abs_dx.max(abs_dy);
 
         debug!(
@@ -124,8 +150,8 @@ impl GestureTracker {
                 gesture.first_xy_discarded = true;
                 continue;
             }
-            gesture.dx += i32::from(dx);
-            gesture.dy += i32::from(dy);
+            gesture.dx = gesture.dx.saturating_add(i32::from(dx));
+            gesture.dy = gesture.dy.saturating_add(i32::from(dy));
         }
 
         true
@@ -135,6 +161,15 @@ impl GestureTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlapping_presses_do_not_repeat_or_delay_release() {
+        let mut t = GestureTracker::new();
+        assert_eq!(t.update_buttons(&[0, 195]), (vec![], vec![195]));
+        assert_eq!(t.update_buttons(&[0, 195, 0, 83]), (vec![], vec![83]));
+        assert_eq!(t.update_buttons(&[0, 83, 0, 83]), (vec![195], vec![]));
+        assert_eq!(t.update_buttons(&[0, 0, 0, 83]), (vec![83], vec![]));
+    }
 
     #[test]
     fn tap_no_movement() {

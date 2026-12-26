@@ -955,13 +955,16 @@ name = "hidpp-daemon"
 version = "0.5.2"
 dependencies = [
  "anyhow",
+ "block2",
  "clap",
+ "dispatch2",
  "enigo",
  "hidpp",
  "hidpp-device",
  "hidpp-transport",
- "libc",
  "muda",
+ "objc2-core-foundation",
+ "objc2-io-kit",
  "serde",
  "tao",
  "tokio",

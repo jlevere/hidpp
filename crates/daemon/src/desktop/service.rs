@@ -1,5 +1,22 @@
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
+
+pub fn homebrew_managed() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME").is_some_and(|home| {
+            Path::new(&home)
+                .join("Library/LaunchAgents/homebrew.mxcl.hidpp.plist")
+                .is_file()
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
 
 /// Check if the login item is currently registered.
 pub fn is_installed() -> bool {
@@ -17,40 +34,26 @@ pub fn is_installed() -> bool {
     }
 }
 
-/// Register the app to start on login (writes plist/unit, does NOT launch).
+#[cfg(target_os = "linux")]
+use linux as backend;
+#[cfg(target_os = "macos")]
+use macos as backend;
+
+#[cfg(unix)]
 pub fn register_login_item() -> anyhow::Result<()> {
-    let exe = std::env::current_exe()?;
-
-    #[cfg(target_os = "macos")]
-    macos::register(&exe)?;
-
-    #[cfg(target_os = "linux")]
-    linux::register(&exe)?;
-
-    #[cfg(target_os = "windows")]
-    {
-        let _ = exe;
-        anyhow::bail!("not yet supported on Windows");
-    }
-
-    Ok(())
+    backend::register(&std::env::current_exe()?)
 }
 
-/// Unregister the login item.
-pub fn uninstall() -> anyhow::Result<()> {
-    #[cfg(target_os = "macos")]
-    macos::uninstall()?;
+#[cfg(unix)]
+pub use backend::uninstall;
 
-    #[cfg(target_os = "linux")]
-    linux::uninstall()?;
-
-    #[cfg(target_os = "windows")]
-    {
-        anyhow::bail!("not yet supported on Windows");
-    }
-
-    Ok(())
+#[cfg(windows)]
+pub fn register_login_item() -> anyhow::Result<()> {
+    anyhow::bail!("start at login is unavailable on Windows")
 }
+
+#[cfg(windows)]
+pub use register_login_item as uninstall;
 
 // ── macOS ──────────────────────────────────────────────────
 
