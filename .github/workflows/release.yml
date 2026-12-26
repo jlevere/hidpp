@@ -20,14 +20,10 @@ jobs:
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           repositories: homebrew-tap
 
-      - name: Determine version
-        id: version
-        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-
       - name: Compute source tarball SHA256
         id: sha
         run: |
-          curl -sL -o source.tar.gz \
+          curl -fsSL -o source.tar.gz \
             "https://github.com/jlevere/hidpp/archive/refs/tags/${GITHUB_REF_NAME}.tar.gz"
           SHA=$(sha256sum source.tar.gz | awk '{print $1}')
           echo "sha256=$SHA" >> "$GITHUB_OUTPUT"
@@ -39,11 +35,16 @@ jobs:
           token: ${{ steps.app-token.outputs.token }}
           path: tap
 
-      - name: Update formula
+      - name: Render formula from the tagged release
+        env:
+          SHA: ${{ steps.sha.outputs.sha256 }}
+        shell: bash
         run: |
-          cd tap
-          sed -i 's|url "https://github.com/jlevere/hidpp/archive/refs/tags/v.*\.tar\.gz"|url "https://github.com/jlevere/hidpp/archive/refs/tags/${{ github.ref_name }}.tar.gz"|' Formula/hidpp.rb
-          sed -i 's|sha256 ".*"|sha256 "${{ steps.sha.outputs.sha256 }}"|' Formula/hidpp.rb
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9][0-9A-Za-z.+-]*$ ]]
+          tar -xOf source.tar.gz --wildcards '*/packaging/homebrew/hidpp.rb.in' |
+            sed -e "s/@TAG@/$GITHUB_REF_NAME/g" -e "s/@SHA256@/$SHA/g" > tap/Formula/hidpp.rb
+          test -s tap/Formula/hidpp.rb
+          ruby -c tap/Formula/hidpp.rb
 
       - name: Commit and push
         run: |
@@ -52,5 +53,5 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add Formula/hidpp.rb
           git diff --cached --quiet && echo "No changes" && exit 0
-          git commit -m "bump hidpp to ${{ steps.version.outputs.version }}"
+          git commit -m "bump hidpp to ${GITHUB_REF_NAME#v}"
           git push

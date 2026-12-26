@@ -1,0 +1,43 @@
+class Hidpp < Formula
+  desc "Configure Logitech devices without Options+"
+  homepage "https://github.com/jlevere/hidpp"
+  url "https://github.com/jlevere/hidpp/archive/refs/tags/@TAG@.tar.gz"
+  sha256 "@SHA256@"
+  license any_of: ["MIT", "Apache-2.0"]
+
+  depends_on "rust" => :build
+  depends_on "pkg-config" => :build
+
+  service do
+    run [opt_bin/"hidppd"]
+    keep_alive true
+  end
+
+  def install
+    system "cargo", "build", "--locked", "--release",
+           "-p", "hidpp-cli",
+           "-p", "hidpp-daemon",
+           "-p", "hidpp-desktop"
+    bin.install "target/release/hidpp", "target/release/hidppd", "target/release/hidpp-tray"
+  end
+
+  def caveats
+    <<~EOS
+      Grant hidppd Input Monitoring and Accessibility in System Settings → Privacy & Security.
+
+      Start the background service with:
+        brew services start hidpp
+
+      Open the optional menu bar client with:
+        hidpp-tray
+
+      Configure gestures and button actions in ~/.config/hidpp/config.toml
+    EOS
+  end
+
+  test do
+    assert_match "hidpp", shell_output("#{bin}/hidpp --help")
+    assert_match "hidppd", shell_output("#{bin}/hidppd --help")
+    assert_match "hidpp-tray", shell_output("#{bin}/hidpp-tray --help")
+  end
+end
