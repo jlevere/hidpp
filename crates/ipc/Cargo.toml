@@ -1,0 +1,21 @@
+[package]
+name = "hidpp-ipc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hidpp = { workspace = true, features = ["serde"] }
+serde.workspace = true
+tarpc.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "net"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

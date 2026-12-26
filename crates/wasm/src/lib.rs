@@ -60,7 +60,7 @@ impl WasmDevice {
     /// Parsed on the JS side for flexibility.
     #[wasm_bindgen(js_name = getDeviceCatalog)]
     pub fn get_device_catalog() -> String {
-        hidpp_device::profile::DB_JSON.to_string()
+        hidpp_core::profile::DB_JSON.to_string()
     }
 
     /// Connect to an already-granted device (no picker dialog).
@@ -644,7 +644,7 @@ impl WasmDevice {
     /// Export device config as TOML string.
     #[wasm_bindgen(js_name = exportConfig)]
     pub async fn export_config(&self) -> Result<String, JsValue> {
-        use hidpp_device::config::{DeviceConfig, DeviceSection, DpiSection};
+        use hidpp_core::config::{DeviceConfig, DeviceSection, DpiSection};
 
         let device = {
             let inner = self.inner.borrow();
