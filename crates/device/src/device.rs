@@ -391,6 +391,16 @@ impl Device {
 
     // --- FirmwareInfo (0x0003) ---
 
+    pub async fn unit_id(&self) -> Result<Option<u32>, DeviceError> {
+        if !self.supports(hidpp::feature_id::FIRMWARE_INFO) {
+            return Ok(None);
+        }
+        let index = self.feature_index(hidpp::feature_id::FIRMWARE_INFO)?;
+        let request = firmware_info::encode_get_entity_count(self.device_index, index, self.sw_id);
+        let reply = self.transport.request(&request).await?;
+        Ok(firmware_info::decode_unit_id(&reply)?)
+    }
+
     /// Read firmware entity info (feature 0x0003).
     pub async fn firmware_info(&self) -> Result<Vec<firmware_info::EntityInfo>, DeviceError> {
         let idx = self.feature_index(hidpp::feature_id::FIRMWARE_INFO)?;

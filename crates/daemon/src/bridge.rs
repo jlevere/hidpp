@@ -1,8 +1,17 @@
 #[derive(Debug, Clone)]
 pub(crate) enum DaemonEvent {
     Dpi(Option<u16>),
-    BatteryUpdate { percentage: u8, charging: bool },
-    ActionExecuted { description: String },
+    Profile {
+        dpi: Option<u16>,
+        error: Option<String>,
+    },
+    BatteryUpdate {
+        percentage: u8,
+        charging: bool,
+    },
+    ActionExecuted {
+        description: String,
+    },
     PermissionDenied,
 }
 

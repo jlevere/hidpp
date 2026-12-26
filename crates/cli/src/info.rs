@@ -3,6 +3,9 @@ use hidpp_core::DeviceProfile;
 
 pub(super) async fn show(device: &Device) {
     println!("Device:   {}", device.info().name);
+    if let Some(id) = device.info().unit_id {
+        println!("Unit ID:  {id:08X}");
+    }
     if let Some(dtype) = device.info().kind {
         println!("Type:     {dtype:?}");
     }

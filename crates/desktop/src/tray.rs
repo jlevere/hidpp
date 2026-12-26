@@ -150,6 +150,9 @@ impl TrayState {
             if let Some(dpi) = device.dpi {
                 parts.push(format!("{dpi} DPI"));
             }
+            if device.profile_error.is_some() {
+                parts.push("Profile error".to_owned());
+            }
             let text = parts.join("  ·  ");
             if let Some(row) = self.device_rows.get(index) {
                 row.set_text(text);

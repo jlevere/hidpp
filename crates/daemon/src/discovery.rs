@@ -11,7 +11,7 @@ use hidpp_transport::native::{self, Interface, InterfaceChange, NativeEnumerator
 use tokio::sync::watch;
 use tracing::warn;
 
-use crate::{Problem, action::Input, classify_error, config::Config, server::Server, session};
+use crate::{Problem, action::Input, classify_error, config::Profiles, server::Server, session};
 
 type Completion = Option<(String, Result<(), DeviceError>)>;
 
@@ -72,7 +72,7 @@ async fn follow_slot<T>(
 async fn open_interface(
     interface: Interface,
     index: Option<DeviceIndex>,
-    cfg: &Config,
+    cfg: &Profiles,
     input: &RefCell<Input>,
     server: &Server,
 ) -> Result<(), DeviceError> {
@@ -139,7 +139,7 @@ async fn open_interface(
 }
 
 pub(crate) async fn run(
-    cfg: &Config,
+    cfg: &Profiles,
     index: Option<DeviceIndex>,
     input: &RefCell<Input>,
     server: &Server,

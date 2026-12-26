@@ -10,7 +10,7 @@ use hidpp::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const WIRE_VERSION: u32 = 2;
+pub const WIRE_VERSION: u32 = 3;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Feature {
@@ -23,6 +23,9 @@ pub struct Feature {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeviceInfo {
     pub session: u64,
+    pub unit_id: Option<u32>,
+    pub has_profile: bool,
+    pub profile_error: Option<String>,
     pub index: DeviceIndex,
     pub product_id: u16,
     pub name: String,
