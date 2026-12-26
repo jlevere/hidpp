@@ -11,8 +11,8 @@ pub struct TrayState {
     permission: Option<Problem>,
     tray: TrayIcon,
     device_item: MenuItem,
-    battery_item: MenuItem,
-    dpi_item: MenuItem,
+    menu: Menu,
+    device_rows: Vec<MenuItem>,
     last_action_item: MenuItem,
     start_at_login_item: CheckMenuItem,
     reconnect_item: MenuItem,
@@ -28,12 +28,7 @@ pub fn build(menu: &Menu) -> anyhow::Result<TrayState> {
 
     // Info section.
     let device_item = MenuItem::new("No device", false, None);
-    let battery_item = MenuItem::new("Battery: --", false, None);
-    let dpi_item = MenuItem::new("DPI: --", false, None);
-
     menu.append(&device_item)?;
-    menu.append(&battery_item)?;
-    menu.append(&dpi_item)?;
     menu.append(&PredefinedMenuItem::separator())?;
 
     // Last action.
@@ -71,8 +66,8 @@ pub fn build(menu: &Menu) -> anyhow::Result<TrayState> {
         permission: None,
         tray,
         device_item,
-        battery_item,
-        dpi_item,
+        menu: menu.clone(),
+        device_rows: Vec::new(),
         last_action_item,
         start_at_login_item,
         reconnect_item,
@@ -85,7 +80,7 @@ pub fn build(menu: &Menu) -> anyhow::Result<TrayState> {
 
 impl TrayState {
     pub fn update(&mut self, status: Option<&Status>) {
-        let active = status.and_then(|s| s.active.as_ref());
+        let devices = status.map_or(&[][..], |s| s.devices.as_slice());
         let problem = status.and_then(|s| s.problem);
         let message = match problem {
             Some(Problem::Config) => "Config error",
@@ -95,7 +90,11 @@ impl TrayState {
             Some(Problem::InputMonitoring) => "Grant Input Monitoring in Settings →",
             Some(Problem::Accessibility) => "Grant Accessibility in Settings →",
             None if status.is_none() => "Service unavailable",
-            None => active.map_or("Searching...", |d| d.name.as_str()),
+            None => match devices {
+                [] => "Searching...",
+                [_] => "Connected",
+                _ => "Connected devices",
+            },
         };
         self.permission =
             problem.filter(|p| matches!(p, Problem::InputMonitoring | Problem::Accessibility));
@@ -108,33 +107,61 @@ impl TrayState {
         } else {
             "Reconnect"
         });
-        let battery = active
-            .and_then(|d| d.battery_pct)
+        let battery = devices
+            .iter()
+            .filter_map(|d| d.battery_pct)
+            .min()
             .map_or_else(|| "--".to_owned(), |n| format!("{n}%"));
-        let charging = if active.and_then(|d| d.charging) == Some(true) {
-            " ⚡"
-        } else {
-            ""
-        };
         self.tray.set_title(Some(&battery));
-        self.battery_item
-            .set_text(format!("Battery: {battery}{charging}"));
-        let dpi = active
-            .and_then(|d| d.dpi)
-            .map_or_else(|| "--".to_owned(), |n| n.to_string());
-        self.dpi_item.set_text(format!("DPI: {dpi}"));
+        self.update_rows(devices);
         self.last_action_item.set_text(format!(
             "Last: {}",
             status
                 .and_then(|s| s.last_action.as_deref())
                 .unwrap_or("--")
         ));
-        let icon = if active.is_some() {
+        let icon = if !devices.is_empty() {
             &self.icon_connected
         } else {
             &self.icon_disconnected
         };
         let _ = self.tray.set_icon(Some(icon.clone()));
+    }
+
+    fn update_rows(&mut self, devices: &[hidpp_client::DeviceInfo]) {
+        for row in self
+            .device_rows
+            .drain(devices.len().min(self.device_rows.len())..)
+        {
+            if let Err(error) = self.menu.remove(&row) {
+                tracing::warn!(%error, "could not remove device from menu");
+            }
+        }
+        for (index, device) in devices.iter().enumerate() {
+            let mut parts = vec![device.name.clone()];
+            if let Some(pct) = device.battery_pct {
+                let charging = if device.charging == Some(true) {
+                    " ⚡"
+                } else {
+                    ""
+                };
+                parts.push(format!("{pct}%{charging}"));
+            }
+            if let Some(dpi) = device.dpi {
+                parts.push(format!("{dpi} DPI"));
+            }
+            let text = parts.join("  ·  ");
+            if let Some(row) = self.device_rows.get(index) {
+                row.set_text(text);
+            } else {
+                let row = MenuItem::new(text, false, None);
+                if let Err(error) = self.menu.insert(&row, index + 1) {
+                    tracing::warn!(%error, "could not add device to menu");
+                    return;
+                }
+                self.device_rows.push(row);
+            }
+        }
     }
 
     pub fn on_menu(&self, id: &muda::MenuId, path: Option<&Path>) -> Option<Command> {

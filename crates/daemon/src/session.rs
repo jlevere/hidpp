@@ -1,14 +1,14 @@
 use std::time::Duration;
 
-use hidpp::feature_id;
 use hidpp::report::LongReport;
 use hidpp::types::{ControlId, DeviceIndex};
+use hidpp::{feature_id, features::unified_battery};
 use hidpp_device::{Device, DeviceError};
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 
 use crate::action::{self, ActionOutcome};
-use crate::bridge::{DaemonEvent, Problem};
+use crate::bridge::DaemonEvent;
 use crate::config::Config;
 use crate::gesture::{self, GestureTracker};
 
@@ -46,13 +46,11 @@ enum DeadlineUpdate {
 async fn setup(
     cfg: &Config,
     index_override: Option<DeviceIndex>,
-    server: &crate::server::Server,
-    generation: u64,
 ) -> Result<
     (
         Device,
         broadcast::Receiver<LongReport>,
-        tokio::sync::mpsc::Receiver<crate::server::Request>,
+        hidpp_ipc::DeviceInfo,
     ),
     DeviceError,
 > {
@@ -65,8 +63,8 @@ async fn setup(
     let name = device.name().to_string();
 
     // Read initial state for the tray.
-    let battery_pct = if device.supports(feature_id::UNIFIED_BATTERY) {
-        device.battery_status().await.ok().map(|b| b.percentage)
+    let battery = if device.supports(feature_id::UNIFIED_BATTERY) {
+        device.battery_status().await.ok()
     } else {
         None
     };
@@ -107,8 +105,8 @@ async fn setup(
         }
     }
 
-    let requests = server.activate(hidpp_ipc::DeviceInfo {
-        session: generation,
+    let info = hidpp_ipc::DeviceInfo {
+        session: 0,
         index: device.device_index(),
         product_id: device.product_id(),
         name,
@@ -123,27 +121,27 @@ async fn setup(
                 version: f.version,
             })
             .collect(),
-        battery_pct,
-        charging: None,
+        battery_pct: battery.as_ref().map(|b| b.percentage),
+        charging: battery.map(|b| b.charging == unified_battery::ChargingStatus::Charging),
         dpi,
-    });
-    Ok((device, rx, requests))
+    };
+    Ok((device, rx, info))
 }
 
 pub(crate) async fn run(
     cfg: &Config,
     index_override: Option<DeviceIndex>,
-    emit: &dyn Fn(DaemonEvent),
     input: &mut action::Input,
     server: &crate::server::Server,
-    generation: u64,
 ) -> Result<(), DeviceError> {
-    let (device, mut rx, requests) = setup(cfg, index_override, server, generation).await?;
-    let commands = crate::operations::process(&device, cfg, server, requests);
+    let (device, mut rx, info) = setup(cfg, index_override).await?;
+    let (session, requests) = server.activate(info);
+    let emit = |event| session.publish(event);
+    let commands = crate::operations::process(&device, cfg, &session, requests);
     tokio::pin!(commands);
     // Check Accessibility permission early so the user sees the error immediately.
     if !input.initialize() {
-        emit(DaemonEvent::Error(Problem::Accessibility));
+        emit(DaemonEvent::PermissionDenied);
     }
 
     let mut gestures = GestureTracker::new();
@@ -162,7 +160,7 @@ pub(crate) async fn run(
                 match result {
                     Ok(report) if !report.is_from(device.device_index()) => continue,
                     Ok(report) => {
-                        match handle_notification(&device, &report, cfg, &mut gestures, input, emit) {
+                        match handle_notification(&device, &report, cfg, &mut gestures, input, &emit) {
                             Some(DeadlineUpdate::Arm) => {
                                 xy_deadline = Some(tokio::time::Instant::now() + XY_VALIDATION_WINDOW);
                             }
@@ -210,7 +208,7 @@ fn execute_and_notify(
             });
         }
         ActionOutcome::PermissionDenied => {
-            emit(DaemonEvent::Error(Problem::Accessibility));
+            emit(DaemonEvent::PermissionDenied);
         }
         ActionOutcome::Failed => {
             // Error already logged inside action::execute.
@@ -319,13 +317,10 @@ fn handle_notification(
 
         // UnifiedBattery — battery status change (push notification).
         0x1004 if function_id.0 == 0 && params.len() >= 3 => {
-            let percentage = params[0];
-            let charging = params[2] != 0;
-            info!("battery {percentage}%");
-            emit(DaemonEvent::BatteryUpdate {
-                percentage,
-                charging,
-            });
+            if let Ok(battery) = unified_battery::decode_get_status(report) {
+                info!("battery {}%", battery.percentage);
+                emit((&battery).into());
+            }
             None
         }
 

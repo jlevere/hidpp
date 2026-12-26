@@ -4,7 +4,7 @@ use clap::{Parser, Subcommand};
 use futures::StreamExt;
 use hidpp::types::{ControlId, DeviceIndex};
 use hidpp_client::{
-    ButtonChange, Client, Device, Operation, Reply, SmartShiftChange, Status, WheelChange,
+    ButtonChange, Client, Device, Operation, Reply, Selector, SmartShiftChange, Status, WheelChange,
 };
 use hidpp_core::DeviceProfile;
 
@@ -18,9 +18,24 @@ struct Cli {
     #[arg(short, long, global = true, default_value = "warn")]
     log_level: String,
 
-    /// Require the active device to match this index (hex: FF for BLE, 01-06 for receiver slots).
+    /// Select a unique device by index (hex: FF for BLE, 01-06 for receiver slots).
     #[arg(long, global = true)]
     device_index: Option<DeviceIndex>,
+
+    /// Select the device session shown by 'hidpp list' (changes on reconnect).
+    #[arg(long, global = true)]
+    session: Option<u64>,
+}
+
+impl Cli {
+    fn target(&self) -> anyhow::Result<Selector> {
+        Ok(match (self.session, self.device_index) {
+            (Some(_), Some(_)) => anyhow::bail!("choose either --session or --device-index"),
+            (Some(id), None) => Selector::Session(id),
+            (None, Some(index)) => Selector::Index(index),
+            (None, None) => Selector::Auto,
+        })
+    }
 }
 
 #[derive(Clone, clap::ValueEnum)]
@@ -48,7 +63,7 @@ enum SetSetting {
 enum Command {
     /// List connected HID++ devices.
     List,
-    /// Show daemon health and the active device.
+    /// Show daemon health and all active devices.
     Status,
     /// Print the current daemon state and subsequent changes.
     Watch,
@@ -98,7 +113,7 @@ async fn main() -> anyhow::Result<()> {
         .with_level(true)
         .init();
 
-    let idx = cli.device_index;
+    let target = cli.target()?;
     match cli.command {
         Command::List => cmd_list().await?,
         Command::Status => print_status(Client::connect().await?.status().await?),
@@ -110,23 +125,23 @@ async fn main() -> anyhow::Result<()> {
             anyhow::bail!("hidppd disconnected");
         }
         Command::Reconnect => Client::connect().await?.reconnect().await?,
-        Command::Info => info::show(&active(idx).await?).await,
-        Command::Get { setting } => cmd_get(idx, setting).await?,
-        Command::Set { setting, value } => cmd_set(idx, setting, &value).await?,
-        Command::Export => cmd_export(idx).await?,
-        Command::Import { file } => cmd_import(idx, &file).await?,
+        Command::Info => info::show(&active(target).await?).await,
+        Command::Get { setting } => cmd_get(target, setting).await?,
+        Command::Set { setting, value } => cmd_set(target, setting, &value).await?,
+        Command::Export => cmd_export(target).await?,
+        Command::Import { file } => cmd_import(target, &file).await?,
         Command::Raw {
             feature,
             function,
             params,
-        } => cmd_raw(idx, &feature, function, &params).await?,
+        } => cmd_raw(target, &feature, function, &params).await?,
     }
 
     Ok(())
 }
 
-async fn active(idx: Option<DeviceIndex>) -> Result<Device, hidpp_client::Error> {
-    Client::connect().await?.device(idx).await
+async fn active(target: Selector) -> Result<Device, hidpp_client::Error> {
+    Client::connect().await?.select(target).await
 }
 
 fn print_status(status: Status) {
@@ -135,16 +150,17 @@ fn print_status(status: Status) {
         status.version,
         status.config_path.display()
     );
-    if let Some(d) = status.active {
-        println!("{} (0x{:02X})", d.name, d.index.0);
+    if status.devices.is_empty() && status.problem.is_none() {
+        println!("Searching for a device");
+    }
+    for d in status.devices {
+        print_device(&d);
         if let Some(percent) = d.battery_pct {
             println!("Battery: {percent}%");
         }
         if let Some(dpi) = d.dpi {
             println!("DPI: {dpi}");
         }
-    } else if status.problem.is_none() {
-        println!("Searching for a device");
     }
     if let Some(problem) = status.problem {
         println!("Status: {problem:?}");
@@ -154,14 +170,30 @@ fn print_status(status: Status) {
     }
 }
 
+fn print_device(device: &hidpp_client::DeviceInfo) {
+    println!(
+        "{} (0x{:02X})  --session {}",
+        device.name, device.index.0, device.session
+    );
+}
+
 async fn cmd_list() -> anyhow::Result<()> {
-    let devices = Client::connect().await?.interfaces().await?;
+    let client = Client::connect().await?;
+    let status = client.status().await?;
+    for device in &status.devices {
+        print_device(device);
+    }
+    if !status.devices.is_empty() {
+        return Ok(());
+    }
+    let devices = client.interfaces().await?;
 
     if devices.is_empty() {
         println!("No HID++ devices found.");
         return Ok(());
     }
 
+    println!("Detected interfaces (no active sessions):");
     for dev in &devices {
         let name = dev.name.as_deref().unwrap_or("Unknown");
         println!("{:04X}:{:04X}  {}", dev.vendor_id, dev.product_id, name,);
@@ -170,8 +202,8 @@ async fn cmd_list() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn cmd_get(idx: Option<DeviceIndex>, setting: GetSetting) -> anyhow::Result<()> {
-    let device = active(idx).await?;
+async fn cmd_get(target: Selector, setting: GetSetting) -> anyhow::Result<()> {
+    let device = active(target).await?;
 
     match setting {
         GetSetting::Battery => {
@@ -294,10 +326,10 @@ fn change(setting: SetSetting, value: &str) -> anyhow::Result<Operation> {
     })
 }
 
-async fn cmd_set(idx: Option<DeviceIndex>, setting: SetSetting, value: &str) -> anyhow::Result<()> {
+async fn cmd_set(target: Selector, setting: SetSetting, value: &str) -> anyhow::Result<()> {
     let operation = change(setting, value)?;
     let remap = matches!(operation, Operation::SetButton(_, ButtonChange::Remap(_)));
-    match active(idx).await?.execute(operation).await? {
+    match active(target).await?.execute(operation).await? {
         Reply::Dpi(applied) => println!("DPI set to {applied}"),
         Reply::SmartShift(s) => println!(
             "SmartShift: {:?}, auto_disengage={}, torque={}",
@@ -313,12 +345,12 @@ async fn cmd_set(idx: Option<DeviceIndex>, setting: SetSetting, value: &str) -> 
     Ok(())
 }
 
-async fn cmd_export(idx: Option<DeviceIndex>) -> anyhow::Result<()> {
-    print!("{}", active(idx).await?.export_config().await?);
+async fn cmd_export(target: Selector) -> anyhow::Result<()> {
+    print!("{}", active(target).await?.export_config().await?);
     Ok(())
 }
 
-async fn cmd_import(idx: Option<DeviceIndex>, file: &str) -> anyhow::Result<()> {
+async fn cmd_import(target: Selector, file: &str) -> anyhow::Result<()> {
     let toml_str = if file == "-" {
         use std::io::Read;
         let mut buf = String::new();
@@ -329,7 +361,7 @@ async fn cmd_import(idx: Option<DeviceIndex>, file: &str) -> anyhow::Result<()> 
     };
 
     hidpp_core::DeviceConfig::from_toml(&toml_str)?;
-    let reply = active(idx)
+    let reply = active(target)
         .await?
         .execute(Operation::Import(toml_str))
         .await?;
@@ -342,7 +374,7 @@ async fn cmd_import(idx: Option<DeviceIndex>, file: &str) -> anyhow::Result<()> 
 }
 
 async fn cmd_raw(
-    idx: Option<DeviceIndex>,
+    target: Selector,
     feature_hex: &str,
     function: u8,
     params_hex: &str,
@@ -368,7 +400,7 @@ async fn cmd_raw(
         params.len() <= 16,
         "raw request accepts at most 16 parameter bytes"
     );
-    let device = active(idx).await?;
+    let device = active(target).await?;
     let Reply::Raw(resp) = device
         .execute(Operation::Raw {
             feature,
@@ -418,6 +450,20 @@ mod tests {
                 setting: GetSetting::Firmware
             }
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn session_selector_cannot_be_combined_with_an_index() -> Result<(), clap::Error> {
+        assert_eq!(
+            Cli::try_parse_from(["hidpp", "info", "--session", "12"])?.session,
+            Some(12)
+        );
+        assert!(
+            Cli::try_parse_from(["hidpp", "--device-index", "ff", "info", "--session", "12"])?
+                .target()
+                .is_err()
+        );
         Ok(())
     }
 

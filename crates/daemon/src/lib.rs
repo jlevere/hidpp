@@ -50,7 +50,7 @@ impl Controls {
     async fn supervise(
         &mut self,
         session: impl Future<Output = Result<(), DeviceError>>,
-        emit: &dyn Fn(DaemonEvent),
+        emit: &dyn Fn(Problem),
     ) -> Trigger {
         // Dropping the session cancels discovery and releases its HID reader.
         // End its scope before parking for the next arrival.
@@ -60,10 +60,10 @@ impl Controls {
             result = session => result,
         };
         match result {
-            Ok(()) => emit(DaemonEvent::Disconnected),
+            Ok(()) => emit(Problem::NoDevice),
             Err(err) => {
                 warn!(%err, "device session failed");
-                emit(DaemonEvent::Error(classify_error(&err)));
+                emit(classify_error(&err));
             }
         }
         self.next(true).await
@@ -78,7 +78,7 @@ pub async fn run(
     let listener = hidpp_ipc::transport::Listener::bind()?;
     let (control, commands) = watch::channel(DaemonCommand::Reconnect);
     let server = server::Server::new(&std::path::absolute(path)?, control);
-    let emit = |event| server.publish(&event);
+    let emit = |problem| server.idle(Some(problem));
     ready()?;
     tokio::select! {
         result = server.listen(listener) => result,
@@ -90,7 +90,7 @@ async fn supervise(
     path: &Path,
     index: Option<DeviceIndex>,
     commands: watch::Receiver<DaemonCommand>,
-    emit: &dyn Fn(DaemonEvent),
+    emit: &dyn Fn(Problem),
     server: &server::Server,
 ) {
     let (tx, wake) = mpsc::channel(1);
@@ -101,22 +101,17 @@ async fn supervise(
     }
     let mut controls = Controls { commands, wake };
     let mut input = action::Input::default();
-    let mut generation = 0;
     loop {
-        generation += 1;
         let trigger = match config::load(path) {
             Ok(cfg) => {
-                emit(DaemonEvent::Reconnecting);
+                server.idle(None);
                 controls
-                    .supervise(
-                        session::run(&cfg, index, emit, &mut input, server, generation),
-                        emit,
-                    )
+                    .supervise(session::run(&cfg, index, &mut input, server), emit)
                     .await
             }
             Err(err) => {
                 warn!(%err, "failed to load configuration");
-                emit(DaemonEvent::Error(Problem::Config));
+                emit(Problem::Config);
                 controls.next(false).await
             }
         };
@@ -183,7 +178,7 @@ mod tests {
         let (watcher, wake) = mpsc::channel(1);
         let mut controls = Controls { commands, wake };
         let emit = |event| {
-            assert!(matches!(event, DaemonEvent::Error(Problem::Timeout)));
+            assert!(matches!(event, Problem::Timeout));
             assert!(watcher.try_send(()).is_ok());
         };
         let session = async { Err(DeviceError::PingFailed) };

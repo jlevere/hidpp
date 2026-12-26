@@ -10,7 +10,7 @@ use hidpp::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const WIRE_VERSION: u32 = 1;
+pub const WIRE_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Feature {
@@ -55,7 +55,7 @@ pub enum Problem {
 pub struct Status {
     pub version: String,
     pub config_path: std::path::PathBuf,
-    pub active: Option<DeviceInfo>,
+    pub devices: Vec<DeviceInfo>,
     pub problem: Option<Problem>,
     pub last_action: Option<String>,
 }

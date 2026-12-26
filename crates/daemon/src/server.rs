@@ -1,10 +1,15 @@
 use futures::{SinkExt, StreamExt};
 use hidpp_ipc::{
-    Failure, HidppApi, Interface, Operation, Reply, Status,
+    DeviceInfo, Failure, HidppApi, Interface, Operation, Reply, Status,
     transport::{self, Channel as Mode, Listener},
 };
 use hidpp_transport::native::NativeEnumerator;
-use std::{io, path::Path};
+use std::{
+    collections::BTreeMap,
+    io,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 use tarpc::{
     context::Context,
     server::{BaseChannel, Channel},
@@ -21,9 +26,29 @@ pub(crate) struct Request {
     pub reply: oneshot::Sender<Result<Reply, Failure>>,
 }
 
+struct Active {
+    info: DeviceInfo,
+    commands: mpsc::Sender<Request>,
+}
+
 struct Published {
-    status: Status,
-    commands: Option<mpsc::Sender<Request>>,
+    config_path: PathBuf,
+    sessions: BTreeMap<u64, Active>,
+    problem: Option<Problem>,
+    last_action: Option<(u64, String)>,
+    next_id: u64,
+}
+
+impl Published {
+    fn snapshot(&self) -> Status {
+        Status {
+            version: env!("CARGO_PKG_VERSION").into(),
+            config_path: self.config_path.clone(),
+            devices: self.sessions.values().map(|s| s.info.clone()).collect(),
+            problem: self.problem,
+            last_action: self.last_action.as_ref().map(|(_, text)| text.clone()),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -32,79 +57,106 @@ pub(crate) struct Server {
     control: watch::Sender<DaemonCommand>,
 }
 
-impl Server {
-    pub fn new(path: &Path, control: watch::Sender<DaemonCommand>) -> Self {
-        let status = Status {
-            version: env!("CARGO_PKG_VERSION").into(),
-            config_path: path.to_owned(),
-            active: None,
-            problem: None,
-            last_action: None,
-        };
-        Self {
-            state: watch::channel(Published {
-                status,
-                commands: None,
-            })
-            .0,
-            control,
-        }
-    }
+// The device task owns this registration. Cancellation removes the command
+// route and its status in the same watch update.
+pub(crate) struct Session<'a> {
+    server: &'a Server,
+    id: u64,
+}
 
-    pub fn activate(&self, info: hidpp_ipc::DeviceInfo) -> mpsc::Receiver<Request> {
-        let (tx, rx) = mpsc::channel(16);
-        self.state.send_modify(|s| {
-            s.status.active = Some(info);
-            s.status.problem = None;
-            s.commands = Some(tx);
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        self.server.state.send_modify(|s| {
+            s.sessions.remove(&self.id);
+            if s.last_action.as_ref().is_some_and(|(id, _)| *id == self.id) {
+                s.last_action = None;
+            }
+            if s.sessions.is_empty() {
+                s.problem = Some(Problem::NoDevice);
+            }
         });
-        rx
     }
+}
 
-    pub fn publish(&self, event: &DaemonEvent) {
-        self.state.send_if_modified(|s| {
-            let status = &mut s.status;
+impl Session<'_> {
+    pub fn publish(&self, event: DaemonEvent) {
+        self.server.state.send_if_modified(|s| {
+            let Some(device) = s.sessions.get_mut(&self.id) else {
+                return false;
+            };
+            let info = &mut device.info;
             match event {
                 DaemonEvent::BatteryUpdate {
                     percentage,
                     charging,
                 } => {
-                    if let Some(device) = &mut status.active {
-                        device.battery_pct = Some(*percentage);
-                        device.charging = Some(*charging);
+                    if (info.battery_pct, info.charging) == (Some(percentage), Some(charging)) {
+                        return false;
                     }
+                    info.battery_pct = Some(percentage);
+                    info.charging = Some(charging);
+                }
+                DaemonEvent::Dpi(value) => {
+                    if info.dpi == value {
+                        return false;
+                    }
+                    info.dpi = value;
                 }
                 DaemonEvent::ActionExecuted { description } => {
-                    status.last_action = Some(description.clone())
+                    s.last_action = Some((self.id, description));
                 }
-                DaemonEvent::Error(Problem::Accessibility) => {
-                    status.problem = Some(Problem::Accessibility)
-                }
-                DaemonEvent::Disconnected | DaemonEvent::Reconnecting | DaemonEvent::Error(_) => {
-                    status.active = None;
-                    s.commands = None;
-                    status.last_action = None;
-                    status.problem = match event {
-                        DaemonEvent::Error(problem) => Some(*problem),
-                        DaemonEvent::Disconnected => Some(Problem::NoDevice),
-                        _ => None,
-                    };
-                }
+                DaemonEvent::PermissionDenied => s.problem = Some(Problem::Accessibility),
             }
             true
         });
     }
+}
 
-    pub fn dpi(&self, value: Option<u16>) {
-        self.state.send_if_modified(|s| {
-            if let Some(device) = &mut s.status.active
-                && device.dpi != value
-            {
-                device.dpi = value;
-                true
-            } else {
-                false
+impl Server {
+    pub fn new(path: &Path, control: watch::Sender<DaemonCommand>) -> Self {
+        let state = Published {
+            config_path: path.to_owned(),
+            sessions: BTreeMap::new(),
+            problem: None,
+            last_action: None,
+            // Start each daemon in a fresh range so a saved CLI selector
+            // doesn't normally refer to a different device across restarts.
+            next_id: SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_micros() as u64,
+        };
+        Self {
+            state: watch::channel(state).0,
+            control,
+        }
+    }
+
+    pub fn activate(&self, mut info: DeviceInfo) -> (Session<'_>, mpsc::Receiver<Request>) {
+        let (commands, rx) = mpsc::channel(16);
+        let mut session = Session {
+            server: self,
+            id: 0,
+        };
+        self.state.send_modify(|s| {
+            session.id = s.next_id;
+            s.next_id += 1;
+            info.session = session.id;
+            s.sessions.insert(session.id, Active { info, commands });
+            if s.problem != Some(Problem::Accessibility) {
+                s.problem = None;
             }
+        });
+        (session, rx)
+    }
+
+    pub fn idle(&self, problem: Option<Problem>) {
+        self.state.send_if_modified(|s| {
+            if !s.sessions.is_empty() || s.problem == problem {
+                return false;
+            }
+            s.problem = problem;
+            true
         });
     }
 
@@ -141,7 +193,7 @@ impl Server {
                 let mut events = transport::framed::<_, (), Status>(stream);
                 loop {
                     // Clone and mark seen together so subscribing cannot lose a change.
-                    let snapshot = updates.borrow_and_update().status.clone();
+                    let snapshot = updates.borrow_and_update().snapshot();
                     events.send(snapshot).await?;
                     tokio::select! {
                         _ = events.next() => break,
@@ -156,7 +208,7 @@ impl Server {
 
 impl HidppApi for Server {
     async fn status(self, _: Context) -> Status {
-        self.state.borrow().status.clone()
+        self.state.borrow().snapshot()
     }
 
     async fn interfaces(self, _: Context) -> Result<Vec<Interface>, Failure> {
@@ -190,14 +242,14 @@ impl HidppApi for Server {
         let (reply, response) = oneshot::channel();
         {
             let state = self.state.borrow();
-            let active = state.status.active.as_ref().ok_or(Failure::Offline)?;
-            if active.session != session {
-                return Err(Failure::StaleSession);
+            if state.sessions.is_empty() {
+                return Err(Failure::Offline);
             }
             state
+                .sessions
+                .get(&session)
+                .ok_or(Failure::StaleSession)?
                 .commands
-                .as_ref()
-                .ok_or(Failure::Offline)?
                 .try_send(Request { operation, reply })
                 .map_err(|e| match e {
                     mpsc::error::TrySendError::Full(_) => Failure::Busy,
@@ -214,9 +266,9 @@ mod tests {
     use hidpp_client::{Client, Error};
     use tokio::net::UnixStream;
 
-    fn example(session: u64) -> hidpp_ipc::DeviceInfo {
+    fn example() -> hidpp_ipc::DeviceInfo {
         hidpp_ipc::DeviceInfo {
-            session,
+            session: 0,
             index: hidpp::DeviceIndex::BLE_DIRECT,
             product_id: 1,
             name: "Test mouse".into(),
@@ -244,7 +296,7 @@ mod tests {
             client.device(None).await,
             Err(Error::Daemon(Failure::Offline))
         ));
-        let mut queue = server.activate(example(1));
+        let (first, mut queue) = server.activate(example());
         let device = client.device(None).await?;
         assert!(matches!(
             client.device(Some(hidpp::DeviceIndex(2))).await,
@@ -254,7 +306,7 @@ mod tests {
         let serve = async {
             let request = queue.recv().await.ok_or(Failure::Offline)?;
             assert!(matches!(request.operation, Operation::SetDpi(1200)));
-            server.dpi(Some(1200));
+            first.publish(DaemonEvent::Dpi(Some(1200)));
             let _ = request.reply.send(Ok(Reply::Dpi(1200)));
             Ok::<_, Failure>(())
         };
@@ -262,10 +314,44 @@ mod tests {
         result?;
         assert!(matches!(reply?, Reply::Dpi(1200)));
         assert_eq!(
-            client.status().await?.active.and_then(|d| d.dpi),
+            client.status().await?.devices.first().and_then(|d| d.dpi),
             Some(1200)
         );
-        let _new_queue = server.activate(example(2));
+        let (second, mut other) = server.activate(example());
+        assert!(matches!(client.device(None).await, Err(Error::Ambiguous)));
+        assert!(matches!(
+            client.device(Some(hidpp::DeviceIndex::BLE_DIRECT)).await,
+            Err(Error::Ambiguous)
+        ));
+        second.publish(DaemonEvent::BatteryUpdate {
+            percentage: 61,
+            charging: false,
+        });
+        let status = client.status().await?;
+        assert_eq!(status.devices.len(), 2);
+        assert_eq!(status.devices[0].battery_pct, None);
+        assert_eq!(status.devices[1].battery_pct, Some(61));
+        assert_eq!(status.devices[1].dpi, Some(800));
+        let target = client
+            .select(hidpp_client::Selector::Session(second.id))
+            .await?;
+        let serve = async {
+            let request = other.recv().await.ok_or(Failure::Offline)?;
+            assert!(queue.try_recv().is_err());
+            let _ = request.reply.send(Ok(Reply::Dpi(800)));
+            Ok::<_, Failure>(())
+        };
+        let (reply, served) = tokio::join!(target.execute(Operation::Dpi), serve);
+        served?;
+        assert!(matches!(reply?, Reply::Dpi(800)));
+        drop(target);
+        let old_id = first.id;
+        drop(first);
+        assert!(matches!(
+            client.select(hidpp_client::Selector::Session(old_id)).await,
+            Err(Error::Daemon(Failure::StaleSession))
+        ));
+        assert_eq!(client.device(None).await?.info().session, second.id);
         assert!(matches!(
             device.execute(Operation::SetDpi(900)).await,
             Err(Error::Daemon(Failure::StaleSession))
@@ -275,16 +361,7 @@ mod tests {
         drop(device);
         drop(client);
         handler.await??;
-        assert_eq!(
-            server
-                .state
-                .borrow()
-                .status
-                .active
-                .as_ref()
-                .map(|d| d.session),
-            Some(2)
-        );
+        assert_eq!(server.state.borrow().sessions.len(), 1);
         Ok(())
     }
 
@@ -301,20 +378,21 @@ mod tests {
                 .next()
                 .await
                 .ok_or(Failure::Offline)??
-                .active
-                .is_none()
+                .devices
+                .is_empty()
         );
-        let _requests = server.activate(example(3));
+        let (session, _requests) = server.activate(example());
         assert_eq!(
             events
                 .next()
                 .await
                 .ok_or(Failure::Offline)??
-                .active
+                .devices
+                .first()
                 .map(|d| d.session),
-            Some(3)
+            Some(session.id)
         );
-        server.publish(&DaemonEvent::Disconnected);
+        drop(session);
         assert_eq!(
             events.next().await.ok_or(Failure::Offline)??.problem,
             Some(Problem::NoDevice)
