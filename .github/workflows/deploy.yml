@@ -22,23 +22,7 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v5
-
-      - uses: DeterminateSystems/nix-installer-action@main
-      - uses: DeterminateSystems/magic-nix-cache-action@main
-
-      - name: Build WASM
-        run: |
-          nix develop --command bash -c \
-            "wasm-pack build crates/wasm --target web --out-dir ../../web/pkg"
-
-      - uses: oven-sh/setup-bun@v2
-
-      - name: Install and build frontend
-        working-directory: web
-        run: |
-          bun install --frozen-lockfile
-          bun run build
-
+      - uses: ./.github/actions/build-web
       - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v4
         with:
