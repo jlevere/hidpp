@@ -25,9 +25,3 @@ impl From<&hidpp::features::unified_battery::BatteryStatus> for DaemonEvent {
 }
 
 pub use hidpp_ipc::Problem;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DaemonCommand {
-    Reconnect,
-    Shutdown,
-}

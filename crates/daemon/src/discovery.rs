@@ -1,4 +1,4 @@
-use std::{cell::RefCell, collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
 use futures::{
     FutureExt, StreamExt,
@@ -11,7 +11,7 @@ use hidpp_transport::native::{self, Interface, InterfaceChange, NativeEnumerator
 use tokio::sync::watch;
 use tracing::warn;
 
-use crate::{Problem, action::Input, classify_error, config::Profiles, server::Server, session};
+use crate::{Problem, classify_error, config::Profiles, server::Server, session};
 
 type Completion = Option<(String, Result<(), DeviceError>)>;
 
@@ -73,7 +73,7 @@ async fn open_interface(
     interface: Interface,
     index: Option<DeviceIndex>,
     cfg: &Profiles,
-    input: &RefCell<Input>,
+    runtime: &session::Runtime,
     server: &Server,
 ) -> Result<(), DeviceError> {
     #[cfg(target_os = "macos")]
@@ -103,7 +103,7 @@ async fn open_interface(
         .is_some_and(|e| transport.slot_link(e.index()).is_none())
         && let Some(direct) = endpoints.pop()
     {
-        return session::run(cfg, direct, input, server).await;
+        return session::run(cfg, direct, runtime, server).await;
     }
 
     let mut slots = FuturesUnordered::new();
@@ -125,7 +125,7 @@ async fn open_interface(
                     Some(endpoint) => endpoint,
                     None => Endpoint::connect(transport.clone(), slot).await?,
                 };
-                session::run(cfg, endpoint, input, server).await
+                session::run(cfg, endpoint, runtime, server).await
             }
             .await;
             if let Err(error) = result {
@@ -141,7 +141,7 @@ async fn open_interface(
 pub(crate) async fn run(
     cfg: &Profiles,
     index: Option<DeviceIndex>,
-    input: &RefCell<Input>,
+    runtime: &session::Runtime,
     server: &Server,
 ) {
     // Register before the snapshot. Duplicate arrivals during enumeration are
@@ -155,7 +155,7 @@ pub(crate) async fn run(
     };
     let mut changes = changes.fuse();
     let mut interfaces = Interfaces::default();
-    let open = |interface| open_interface(interface, index, cfg, input, server);
+    let open = |interface| open_interface(interface, index, cfg, runtime, server);
     match NativeEnumerator::discover().await {
         Ok(snapshot) => {
             for interface in snapshot.into_interfaces() {

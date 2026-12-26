@@ -1,7 +1,6 @@
 use std::cell::RefCell;
 
 use hidpp::report::LongReport;
-use hidpp::types::ControlId;
 use hidpp::{feature_id, features::unified_battery};
 use hidpp_device::{Device, DeviceError, Endpoint};
 use tokio::sync::broadcast;
@@ -9,76 +8,21 @@ use tracing::{debug, info, warn};
 
 use crate::action::{self, ActionOutcome};
 use crate::bridge::DaemonEvent;
-use crate::config::{Config, Profile, Profiles};
+use crate::config::{Config, Profiles};
 use crate::gesture::{self, GestureTracker};
+use crate::mappings::{History, Mappings};
 
-/// Divert flag constants for SetCtrlIdReporting (0x1B04 fn3).
-///
-/// SET request flags byte layout:
-///   bit 0: divert (1 = divert to software)
-///   bit 1: dvalid (1 = this write changes the divert bit)
-///   bit 4: rawXY  (1 = enable raw XY delta reporting)
-///   bit 5: rvalid (1 = this write changes the rawXY bit)
-///
-/// GET/SET response flags byte layout (different — state bits only):
-///   bit 0: diverted
-///   bit 1: rawXY enabled
-///   bit 2: persist enabled
-const DIVERT_FLAGS: u8 = 0x03;
-const DIVERT_RAW_XY_FLAGS: u8 = 0x33;
-
-async fn device_config(cfg: &Config, device: &Device) -> Config {
-    if !device.supports(feature_id::SPECIAL_KEYS_V4) || cfg.all_diverted_cids().next().is_none() {
-        return Config::default();
-    }
-    match device.special_keys_list().await {
-        Ok(controls) => cfg.for_controls(controls.iter().map(|control| control.cid.0)),
-        Err(error) => {
-            warn!(%error, "could not identify controls, skipping button mappings");
-            Config::default()
-        }
-    }
-}
-
-async fn configure(
-    cfg: &Config,
-    profile: &Profile,
-    device: &Device,
-) -> (Option<u16>, Option<String>) {
-    let mut dpi = None;
-    let mut errors = Vec::new();
-    if let Err(error) = crate::settings::apply(device, profile, &mut dpi).await {
-        errors.push(error.to_string());
-    }
-    // Auto-divert configured buttons.
-    for cid in cfg.all_diverted_cids() {
-        let flags = if cfg.is_gesture_cid(cid) {
-            DIVERT_RAW_XY_FLAGS
-        } else {
-            DIVERT_FLAGS
-        };
-        match device
-            .special_key_set_reporting(ControlId(cid), flags, ControlId(0), 0)
-            .await
-        {
-            Ok(r) if r.is_diverted() && (!cfg.is_gesture_cid(cid) || r.raw_xy_enabled()) => {
-                debug!(cid, "diverted control");
-            }
-            Ok(_) => errors.push(format!("device rejected diversion of CID {cid}")),
-            Err(e) => errors.push(format!("CID {cid}: {e}")),
-        }
-    }
-    let error = (!errors.is_empty()).then(|| errors.join(", "));
-    if let Some(error) = &error {
-        warn!(%error, name = device.name(), "could not apply all settings");
-    }
-    (dpi, error)
+#[derive(Default)]
+pub(crate) struct Runtime {
+    pub input: RefCell<action::Input>,
+    history: History,
 }
 
 async fn setup<'a>(
     profiles: &'a Profiles,
+    history: &'a History,
     device: &Device,
-) -> (&'a Profile, Config, hidpp_ipc::DeviceInfo) {
+) -> (Mappings<'a>, hidpp_ipc::DeviceInfo) {
     let unit_id = match device.unit_id().await {
         Ok(id) => id,
         Err(error) => {
@@ -87,7 +31,7 @@ async fn setup<'a>(
         }
     };
     let (profile, has_profile) = profiles.resolve(unit_id);
-    let cfg = device_config(&profile.mappings, device).await;
+    let mappings = Mappings::resolve(device, profile, history, unit_id).await;
     let name = device.name().to_string();
 
     // Read initial state for the tray.
@@ -96,7 +40,7 @@ async fn setup<'a>(
     } else {
         None
     };
-    let (dpi, profile_error) = configure(&cfg, profile, device).await;
+    let (dpi, profile_error) = mappings.apply(device).await;
 
     let info = hidpp_ipc::DeviceInfo {
         unit_id,
@@ -121,35 +65,34 @@ async fn setup<'a>(
         charging: battery.map(|b| b.charging == unified_battery::ChargingStatus::Charging),
         dpi,
     };
-    (profile, cfg, info)
+    (mappings, info)
 }
 
 pub(crate) async fn run(
     profiles: &Profiles,
     endpoint: Endpoint,
-    input: &RefCell<action::Input>,
+    runtime: &Runtime,
     server: &crate::server::Server,
 ) -> Result<(), DeviceError> {
     #[cfg(target_os = "macos")]
     let guard = crate::platform::PowerAssertion::prevent_idle_sleep("HID++ device setup");
     let device = endpoint.open().await?;
     let rx = device.subscribe();
-    let (profile, cfg, info) = setup(profiles, &device).await;
+    let (mappings, info) = setup(profiles, &runtime.history, &device).await;
     #[cfg(target_os = "macos")]
     drop(guard);
     let (session, requests) = server.activate(info);
     // Notifications may need the same writer as an in-flight RPC. Keep both
     // futures runnable while either is waiting for a HID transaction.
     tokio::select! {
-        () = crate::operations::process(&device, &cfg, &session, requests) => Ok(()),
-        result = notifications(&device, &cfg, profile, &session, input, rx) => result,
+        () = crate::operations::process(&device, &mappings.config, &session, requests) => Ok(()),
+        result = notifications(&device, &mappings, &session, &runtime.input, rx) => result,
     }
 }
 
 async fn notifications(
     device: &Device,
-    cfg: &Config,
-    profile: &Profile,
+    mappings: &Mappings<'_>,
     session: &crate::server::Session<'_>,
     input: &RefCell<action::Input>,
     mut rx: broadcast::Receiver<LongReport>,
@@ -171,13 +114,13 @@ async fn notifications(
                     && hidpp::features::wireless_status::requests_reconfiguration(&report)
                 {
                     gestures = GestureTracker::new();
-                    let (dpi, error) = configure(cfg, profile, device).await;
+                    let (dpi, error) = mappings.apply(device).await;
                     emit(DaemonEvent::Profile { dpi, error });
                 } else {
                     handle_notification(
                         feature,
                         &report,
-                        cfg,
+                        &mappings.config,
                         &mut gestures,
                         &mut input.borrow_mut(),
                         &emit,
