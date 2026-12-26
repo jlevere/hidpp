@@ -1,7 +1,7 @@
 use enigo::{Direction, Enigo, Key, Keyboard as _, Settings};
 use tracing::{error, info, warn};
 
-use crate::config::{Action, ExplicitAction};
+use crate::config::Action;
 
 /// Outcome of executing an action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,26 +50,45 @@ impl Input {
     }
 
     pub fn execute(&mut self, action: &Action) -> ActionOutcome {
-        let keys = match action {
-            Action::Keystroke(keys) | Action::Explicit(ExplicitAction::Keystroke { keys }) => keys,
-            Action::Explicit(ExplicitAction::Command { run }) => return execute_command(run),
-        };
-        let Some((modifiers, key)) = parse_shortcut(keys) else {
-            error!("invalid shortcut: {keys}");
-            return ActionOutcome::Failed;
+        let shortcut = match action {
+            Action::Keystroke(shortcut) => shortcut,
+            Action::Command(run) => return execute_command(run),
         };
         let Self::Ready(enigo) = self else {
             return ActionOutcome::PermissionDenied;
         };
-        send_shortcut(&modifiers, key, |key, direction| enigo.key(key, direction))
+        send_shortcut(&shortcut.modifiers, shortcut.key, |key, direction| {
+            enigo.key(key, direction)
+        })
     }
 }
 
-fn parse_shortcut(keys: &str) -> Option<(Vec<Key>, Key)> {
-    let mut parts = keys.split('+').map(str::trim);
-    let key = parse_key(parts.next_back()?)?;
-    let modifiers = parts.map(parse_key).collect::<Option<Vec<_>>>()?;
-    Some((modifiers, key))
+#[derive(Debug, Clone)]
+pub struct Shortcut {
+    keys: String,
+    modifiers: Vec<Key>,
+    key: Key,
+}
+
+impl Shortcut {
+    pub(crate) fn parse(keys: String) -> Result<Self, String> {
+        let mut parts = keys.split('+').map(str::trim);
+        let invalid = || format!("invalid shortcut: {keys}");
+        let key = parts.next_back().and_then(parse_key).ok_or_else(invalid)?;
+        let modifiers = parts
+            .map(parse_key)
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(invalid)?;
+        Ok(Self {
+            keys,
+            modifiers,
+            key,
+        })
+    }
+
+    pub(crate) fn keys(&self) -> &str {
+        &self.keys
+    }
 }
 
 fn send_shortcut<E: std::fmt::Display>(
@@ -192,10 +211,7 @@ fn parse_key(name: &str) -> Option<Key> {
             Key::Unicode(ch)
         }
 
-        _ => {
-            error!("unknown key name: {name}");
-            return None;
-        }
+        _ => return None,
     };
     Some(key)
 }
@@ -206,9 +222,9 @@ mod tests {
 
     #[test]
     fn invalid_shortcuts_do_not_fall_back_to_plain_keys() {
-        assert!(parse_shortcut("crtl+q").is_none());
-        assert!(parse_shortcut("alt++a").is_none());
-        assert!(parse_shortcut("ctrl + shift + a").is_some());
+        assert!(Shortcut::parse("crtl+q".into()).is_err());
+        assert!(Shortcut::parse("alt++a".into()).is_err());
+        assert!(Shortcut::parse("ctrl + shift + a".into()).is_ok());
     }
 
     #[test]

@@ -96,43 +96,49 @@ fn default_threshold() -> i32 {
     50
 }
 
-/// An action triggered by a diverted button or gesture.
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize)]
 #[serde(untagged)]
-pub enum Action {
-    /// Shorthand: just a keystroke string like "ctrl+left".
-    Keystroke(String),
-    /// Explicit action with type.
+enum RawAction {
+    Shorthand(String),
     Explicit(ExplicitAction),
 }
 
-/// Explicit action definition.
-#[derive(Debug, Deserialize, Clone)]
-#[serde(tag = "type")]
-pub enum ExplicitAction {
-    /// Send a keystroke combination.
-    #[serde(rename = "keystroke")]
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum ExplicitAction {
     Keystroke { keys: String },
-    /// Run a shell command.
-    #[serde(rename = "command")]
     Command { run: String },
 }
 
-impl Action {
-    /// Get the keystroke string if this is a keystroke action.
-    pub fn keystroke(&self) -> Option<&str> {
-        match self {
-            Action::Keystroke(s) => Some(s),
-            Action::Explicit(ExplicitAction::Keystroke { keys }) => Some(keys),
-            Action::Explicit(ExplicitAction::Command { .. }) => None,
+#[derive(Debug, Deserialize, Clone)]
+#[serde(try_from = "RawAction")]
+pub enum Action {
+    Keystroke(crate::action::Shortcut),
+    Command(String),
+}
+
+impl TryFrom<RawAction> for Action {
+    type Error = String;
+
+    fn try_from(raw: RawAction) -> Result<Self, Self::Error> {
+        match raw {
+            RawAction::Shorthand(keys)
+            | RawAction::Explicit(ExplicitAction::Keystroke { keys }) => {
+                crate::action::Shortcut::parse(keys).map(Self::Keystroke)
+            }
+            RawAction::Explicit(ExplicitAction::Command { run }) if run.trim().is_empty() => {
+                Err("empty command".into())
+            }
+            RawAction::Explicit(ExplicitAction::Command { run }) => Ok(Self::Command(run)),
         }
     }
+}
 
-    /// Get the command string if this is a command action.
-    pub fn command(&self) -> Option<&str> {
+impl Action {
+    pub(crate) fn description(&self) -> &str {
         match self {
-            Action::Explicit(ExplicitAction::Command { run }) => Some(run),
-            _ => None,
+            Self::Keystroke(shortcut) => shortcut.keys(),
+            Self::Command(command) => command,
         }
     }
 }
@@ -222,6 +228,26 @@ pub fn load(path: &Path) -> anyhow::Result<Config> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_actions_before_diverting_buttons() -> anyhow::Result<()> {
+        for input in [
+            "[buttons]\n83='crtl+q'",
+            "[gestures.195]\ntap={ type='keystroke', keys='ctrl++a' }",
+            "[buttons]\n83={ type='command', run=' ' }",
+        ] {
+            assert!(parse(input).is_err(), "{input}");
+        }
+        let cfg = parse(
+            "[buttons]\n83={ type='keystroke', keys='ctrl+q' }\n86={ type='command', run='echo ok' }",
+        )?;
+        assert_eq!(cfg.buttons[&83].description(), "ctrl+q");
+        assert_eq!(cfg.buttons[&86].description(), "echo ok");
+        parse(SAMPLE_CONFIG)?;
+        Ok(())
+    }
+
     #[test]
     fn rejects_ambiguous_controls_and_invalid_thresholds() {
         for input in [
@@ -233,8 +259,6 @@ mod tests {
             assert!(parse(input).is_err(), "{input}");
         }
     }
-
-    use super::*;
 
     #[test]
     fn parse_buttons_and_gestures() {

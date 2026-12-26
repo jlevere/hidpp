@@ -242,7 +242,7 @@ fn handle_notification(
                     gesture::GestureResult::Tap => ("tap".to_string(), gesture_cfg.tap.as_ref()),
                 };
                 if let Some(action) = action {
-                    let action_desc = action_description(action);
+                    let action_desc = action.description();
                     let tray_desc = format!("{desc} → {action_desc}");
                     execute_and_notify(
                         input,
@@ -263,7 +263,7 @@ fn handle_notification(
                     gestures.button_pressed(cid);
                     arm = true;
                 } else if let Some(action) = cfg.buttons.get(&cid) {
-                    let desc = action_description(action);
+                    let desc = action.description();
                     execute_and_notify(
                         input,
                         action,
@@ -311,11 +311,4 @@ fn handle_notification(
             None
         }
     }
-}
-
-/// Get a short description of an action for logging.
-fn action_description(action: &crate::config::Action) -> &str {
-    action
-        .keystroke()
-        .unwrap_or_else(|| action.command().unwrap_or("?"))
 }
