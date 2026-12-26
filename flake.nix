@@ -25,7 +25,7 @@
           filter = path: type:
             (craneLib.filterCargoSources path type)
             || (builtins.match ".*\\.json$" path != null)
-            || (builtins.baseNameOf path == "Info.plist");
+            || (builtins.baseNameOf path == "Daemon.plist");
         };
 
         # Common args for all native crate builds.
@@ -61,15 +61,17 @@
           cargoExtraArgs = "-p hidpp-cli";
         });
 
-        # macOS .app bundle for the daemon.
-        # Wrapping as .app makes Accessibility permissions stick
-        # (macOS grants permissions to bundles, not bare binaries).
+        hidpp-desktop = craneLib.buildPackage (commonArgs // {
+          inherit cargoArtifacts;
+          cargoExtraArgs = "-p hidpp-desktop";
+        });
+
         hidpp-app = pkgs.stdenv.mkDerivation {
           pname = "hidpp";
           inherit version;
           src = ./bundle;
 
-          buildInputs = [ hidpp-daemon hidpp-cli ];
+          buildInputs = [ hidpp-daemon hidpp-cli hidpp-desktop ];
 
           installPhase = ''
             mkdir -p "$out/Applications/HID++.app/Contents/MacOS"
@@ -79,7 +81,7 @@
             cp ${./bundle/AppIcon.icns} "$out/Applications/HID++.app/Contents/Resources/AppIcon.icns"
             echo 'APPL????' > "$out/Applications/HID++.app/Contents/PkgInfo"
 
-            # Both binaries in the .app bundle.
+            cp ${hidpp-desktop}/bin/hidpp-tray "$out/Applications/HID++.app/Contents/MacOS/hidpp-tray"
             cp ${hidpp-daemon}/bin/hidppd "$out/Applications/HID++.app/Contents/MacOS/hidppd"
             cp ${hidpp-cli}/bin/hidpp "$out/Applications/HID++.app/Contents/MacOS/hidpp"
 
@@ -133,13 +135,14 @@
         packages = {
           default = hidpp-app;
           daemon = hidpp-daemon;
+          desktop = hidpp-desktop;
           cli = hidpp-cli;
           app = hidpp-app;
           dmg = hidpp-dmg;
         };
 
         checks = {
-          inherit hidpp-daemon hidpp-cli;
+          inherit hidpp-daemon hidpp-cli hidpp-desktop;
           clippy = craneLib.cargoClippy (commonArgs // {
             inherit cargoArtifacts;
             cargoClippyExtraArgs = "-- -D warnings";

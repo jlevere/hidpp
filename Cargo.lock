@@ -1104,16 +1104,29 @@ dependencies = [
  "hidpp-device",
  "hidpp-ipc",
  "hidpp-transport",
- "muda",
  "objc2-core-foundation",
  "objc2-io-kit",
  "serde",
- "tao",
  "tarpc",
  "tokio",
  "toml",
  "tracing",
  "tracing-oslog",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "hidpp-desktop"
+version = "0.5.2"
+dependencies = [
+ "anyhow",
+ "clap",
+ "futures",
+ "hidpp-client",
+ "muda",
+ "tao",
+ "tokio",
+ "tracing",
  "tracing-subscriber",
  "tray-icon",
 ]

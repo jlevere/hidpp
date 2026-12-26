@@ -5,15 +5,15 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleExecutable</key>
-	<string>hidppd</string>
+	<string>hidpp-tray</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.jlevere.hidpp</string>
+	<string>com.jlevere.hidpp.tray</string>
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
 	<key>CFBundleName</key>
 	<string>HID++</string>
 	<key>CFBundleDisplayName</key>
-	<string>HID++ Daemon</string>
+	<string>HID++</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>

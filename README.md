@@ -17,13 +17,13 @@ brew install jlevere/tap/hidpp
 brew services start hidpp
 ```
 
-Grant **Input Monitoring** and **Accessibility** in System Settings → Privacy & Security.
+Grant **Input Monitoring** and **Accessibility** to `hidppd` in System Settings → Privacy & Security. Run `hidpp-tray` for the menu bar.
 
 ### From source (Linux / Windows / macOS)
 
 ```
 cargo install --git https://github.com/jlevere/hidpp --locked \
-  --bins -p hidpp-cli -p hidpp-daemon
+  --bins -p hidpp-cli -p hidpp-daemon -p hidpp-desktop
 ```
 
 Tracks `main`. To pin a release, add `--tag vX.Y.Z`.
@@ -56,6 +56,8 @@ https://jlevere.github.io/hidpp/
 Works in Chrome and Edge (WebHID). Demo mode works in any browser.
 
 ## CLI
+
+The CLI requires a running `hidppd` service.
 
 ```
 hidpp info

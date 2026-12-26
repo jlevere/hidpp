@@ -46,7 +46,6 @@ enum DeadlineUpdate {
 async fn setup(
     cfg: &Config,
     index_override: Option<DeviceIndex>,
-    emit: &dyn Fn(DaemonEvent),
     server: &crate::server::Server,
     generation: u64,
 ) -> Result<
@@ -112,7 +111,7 @@ async fn setup(
         session: generation,
         index: device.device_index(),
         product_id: device.product_id(),
-        name: name.clone(),
+        name,
         kind: device.device_type().copied(),
         protocol: device.protocol_version(),
         features: device
@@ -128,11 +127,6 @@ async fn setup(
         charging: None,
         dpi,
     });
-    emit(DaemonEvent::Connected {
-        name,
-        battery_pct,
-        dpi,
-    });
     Ok((device, rx, requests))
 }
 
@@ -144,7 +138,7 @@ pub(crate) async fn run(
     server: &crate::server::Server,
     generation: u64,
 ) -> Result<(), DeviceError> {
-    let (device, mut rx, requests) = setup(cfg, index_override, emit, server, generation).await?;
+    let (device, mut rx, requests) = setup(cfg, index_override, server, generation).await?;
     let commands = crate::operations::process(&device, cfg, server, requests);
     tokio::pin!(commands);
     // Check Accessibility permission early so the user sees the error immediately.

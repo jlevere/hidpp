@@ -1,22 +1,7 @@
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::process::Command;
-
-pub fn homebrew_managed() -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        std::env::var_os("HOME").is_some_and(|home| {
-            Path::new(&home)
-                .join("Library/LaunchAgents/homebrew.mxcl.hidpp.plist")
-                .is_file()
-        })
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        false
-    }
-}
 
 /// Check if the login item is currently registered.
 pub fn is_installed() -> bool {
@@ -61,7 +46,7 @@ pub use register_login_item as uninstall;
 mod macos {
     use super::*;
 
-    const PLIST_LABEL: &str = "com.jlevere.hidpp";
+    const PLIST_LABEL: &str = "com.jlevere.hidpp.tray";
 
     pub(crate) fn plist_path() -> PathBuf {
         let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
@@ -72,7 +57,7 @@ mod macos {
 
     fn generate_plist(exe_path: &Path) -> String {
         let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-        let log_path = Path::new(&home).join("Library/Logs/hidppd.log");
+        let log_path = Path::new(&home).join("Library/Logs/hidpp-tray.log");
         format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -86,13 +71,6 @@ mod macos {
     </array>
     <key>RunAtLoad</key>
     <true/>
-    <key>KeepAlive</key>
-    <dict>
-        <key>SuccessfulExit</key>
-        <false/>
-    </dict>
-    <key>ThrottleInterval</key>
-    <integer>5</integer>
     <key>StandardOutPath</key>
     <string>{log}</string>
     <key>StandardErrorPath</key>
@@ -119,9 +97,6 @@ mod macos {
     pub fn uninstall() -> anyhow::Result<()> {
         let plist = plist_path();
         if plist.exists() {
-            let _ = Command::new("launchctl")
-                .args(["unload", &plist.to_string_lossy()])
-                .output();
             std::fs::remove_file(&plist)?;
         }
         Ok(())
@@ -138,21 +113,19 @@ mod linux {
         let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
         Path::new(&home)
             .join(".config/systemd/user")
-            .join("hidppd.service")
+            .join("hidpp-tray.service")
     }
 
     fn generate_unit(exe_path: &Path) -> String {
         format!(
             r#"[Unit]
-Description=HID++ device daemon
+Description=HID++ tray client
 Documentation=https://github.com/jlevere/hidpp
 After=graphical-session.target
 
 [Service]
 Type=simple
 ExecStart={exe}
-Restart=on-failure
-RestartSec=5
 Environment=RUST_LOG=info
 
 [Install]
@@ -171,7 +144,7 @@ WantedBy=default.target"#,
             .args(["--user", "daemon-reload"])
             .output();
         let _ = Command::new("systemctl")
-            .args(["--user", "enable", "hidppd.service"])
+            .args(["--user", "enable", "hidpp-tray.service"])
             .output();
         Ok(())
     }
@@ -179,10 +152,10 @@ WantedBy=default.target"#,
     pub fn uninstall() -> anyhow::Result<()> {
         let unit = service_path();
         let _ = Command::new("systemctl")
-            .args(["--user", "stop", "hidppd.service"])
+            .args(["--user", "stop", "hidpp-tray.service"])
             .output();
         let _ = Command::new("systemctl")
-            .args(["--user", "disable", "hidppd.service"])
+            .args(["--user", "disable", "hidpp-tray.service"])
             .output();
         if unit.exists() {
             std::fs::remove_file(&unit)?;

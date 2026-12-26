@@ -17,7 +17,7 @@ use hidpp_transport::{TransportError, native::watch_arrivals};
 use tokio::sync::{mpsc, watch};
 use tracing::warn;
 
-pub use bridge::{DaemonCommand, DaemonEvent, Problem};
+use bridge::{DaemonCommand, DaemonEvent, Problem};
 pub use listen::run_listen_only;
 
 struct Controls {
@@ -73,16 +73,13 @@ impl Controls {
 pub async fn run(
     path: &Path,
     index: Option<DeviceIndex>,
-    control: watch::Sender<DaemonCommand>,
-    commands: watch::Receiver<DaemonCommand>,
-    publish: impl Fn(DaemonEvent),
+    ready: impl FnOnce() -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     let listener = hidpp_ipc::transport::Listener::bind()?;
+    let (control, commands) = watch::channel(DaemonCommand::Reconnect);
     let server = server::Server::new(&std::path::absolute(path)?, control);
-    let emit = |event| {
-        server.publish(&event);
-        publish(event);
-    };
+    let emit = |event| server.publish(&event);
+    ready()?;
     tokio::select! {
         result = server.listen(listener) => result,
         () = supervise(path,index,commands,&emit,&server) => Ok(()),

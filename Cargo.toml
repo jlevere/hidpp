@@ -10,9 +10,10 @@ members = [
     "crates/cli",
     "crates/wasm",
     "crates/daemon",
+    "crates/desktop",
 ]
 
-default-members = ["crates/core", "crates/ipc", "crates/client", "crates/cli", "crates/daemon", "crates/device", "crates/protocol", "crates/transport"]
+default-members = ["crates/desktop", "crates/core", "crates/ipc", "crates/client", "crates/cli", "crates/daemon", "crates/device", "crates/protocol", "crates/transport"]
 
 [workspace.package]
 version = "0.5.2"
