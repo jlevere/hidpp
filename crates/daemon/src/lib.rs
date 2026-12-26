@@ -4,6 +4,7 @@ pub mod config;
 mod discovery;
 mod gesture;
 mod listen;
+mod mappings;
 mod operations;
 #[cfg(target_os = "macos")]
 mod platform;
@@ -11,7 +12,7 @@ mod server;
 mod session;
 mod settings;
 
-use std::{cell::RefCell, path::Path};
+use std::path::Path;
 
 use hidpp::DeviceIndex;
 use hidpp_device::DeviceError;
@@ -80,7 +81,7 @@ async fn supervise(
     #[cfg(not(target_os = "macos"))]
     drop(power);
     let mut controls = Controls { commands, wake };
-    let mut input = RefCell::new(action::Input::default());
+    let mut runtime = session::Runtime::default();
     let mut profiles = match config::read(path) {
         Ok(profiles) => Some(Box::new(profiles)),
         Err(err) => {
@@ -94,7 +95,7 @@ async fn supervise(
             Some(cfg) => {
                 server.idle(None);
                 controls
-                    .supervise(discovery::run(cfg, index, &input, server))
+                    .supervise(discovery::run(cfg, index, &runtime, server))
                     .await
             }
             None => controls.next(false).await,
@@ -102,7 +103,7 @@ async fn supervise(
         match trigger {
             Trigger::Shutdown => return,
             Trigger::Reconnect(next) => {
-                input.get_mut().permissions_changed();
+                runtime.input.get_mut().permissions_changed();
                 profiles = Some(next);
             }
             Trigger::Wake => {}
