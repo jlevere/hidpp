@@ -1,6 +1,7 @@
 mod action;
 mod bridge;
 pub mod config;
+mod discovery;
 mod gesture;
 mod listen;
 mod operations;
@@ -9,11 +10,11 @@ mod platform;
 mod server;
 mod session;
 
-use std::path::Path;
+use std::{cell::RefCell, path::Path};
 
 use hidpp::DeviceIndex;
 use hidpp_device::DeviceError;
-use hidpp_transport::{TransportError, native::watch_arrivals};
+use hidpp_transport::TransportError;
 use tokio::sync::{mpsc, watch};
 use tracing::warn;
 
@@ -47,26 +48,12 @@ impl Controls {
         }
     }
 
-    async fn supervise(
-        &mut self,
-        session: impl Future<Output = Result<(), DeviceError>>,
-        emit: &dyn Fn(Problem),
-    ) -> Trigger {
-        // Dropping the session cancels discovery and releases its HID reader.
-        // End its scope before parking for the next arrival.
-        let result = tokio::select! {
+    async fn supervise(&mut self, devices: impl Future<Output = ()>) -> Trigger {
+        tokio::select! {
             biased;
-            trigger = self.next(true) => return trigger,
-            result = session => result,
-        };
-        match result {
-            Ok(()) => emit(Problem::NoDevice),
-            Err(err) => {
-                warn!(%err, "device session failed");
-                emit(classify_error(&err));
-            }
+            trigger = self.next(true) => trigger,
+            () = devices => self.next(true).await,
         }
-        self.next(true).await
     }
 }
 
@@ -78,11 +65,10 @@ pub async fn run(
     let listener = hidpp_ipc::transport::Listener::bind()?;
     let (control, commands) = watch::channel(DaemonCommand::Reconnect);
     let server = server::Server::new(&std::path::absolute(path)?, control);
-    let emit = |problem| server.idle(Some(problem));
     ready()?;
     tokio::select! {
         result = server.listen(listener) => result,
-        () = supervise(path,index,commands,&emit,&server) => Ok(()),
+        () = supervise(path,index,commands,&server) => Ok(()),
     }
 }
 
@@ -90,34 +76,32 @@ async fn supervise(
     path: &Path,
     index: Option<DeviceIndex>,
     commands: watch::Receiver<DaemonCommand>,
-    emit: &dyn Fn(Problem),
     server: &server::Server,
 ) {
-    let (tx, wake) = mpsc::channel(1);
+    let (power, wake) = mpsc::channel(1);
     #[cfg(target_os = "macos")]
-    let _power = platform::watch_power(tx.clone());
-    if let Err(err) = watch_arrivals(tx) {
-        warn!(%err, "HID arrival notifications unavailable");
-    }
+    let _power = platform::watch_power(power);
+    #[cfg(not(target_os = "macos"))]
+    drop(power);
     let mut controls = Controls { commands, wake };
-    let mut input = action::Input::default();
+    let mut input = RefCell::new(action::Input::default());
     loop {
         let trigger = match config::load(path) {
             Ok(cfg) => {
                 server.idle(None);
                 controls
-                    .supervise(session::run(&cfg, index, &mut input, server), emit)
+                    .supervise(discovery::run(&cfg, index, &input, server))
                     .await
             }
             Err(err) => {
                 warn!(%err, "failed to load configuration");
-                emit(Problem::Config);
+                server.idle(Some(Problem::Config));
                 controls.next(false).await
             }
         };
         match trigger {
             Trigger::Shutdown => return,
-            Trigger::Reconnect => input.permissions_changed(),
+            Trigger::Reconnect => input.get_mut().permissions_changed(),
             Trigger::Wake => {}
         }
     }
@@ -154,7 +138,7 @@ mod tests {
             tx.send_replace(DaemonCommand::Shutdown);
             pending().await
         };
-        assert_eq!(controls.supervise(setup, &|_| {}).await, Trigger::Shutdown);
+        assert_eq!(controls.supervise(setup).await, Trigger::Shutdown);
     }
 
     #[tokio::test]
@@ -166,27 +150,22 @@ mod tests {
             tx.send_replace(DaemonCommand::Reconnect);
             pending().await
         };
-        assert_eq!(
-            controls.supervise(session, &|_| {}).await,
-            Trigger::Reconnect
-        );
+        assert_eq!(controls.supervise(session).await, Trigger::Reconnect);
     }
 
     #[tokio::test]
-    async fn failed_connection_waits_for_a_real_arrival() {
+    async fn stopped_discovery_can_still_wake() {
         let (_tx, commands) = watch::channel(DaemonCommand::Reconnect);
         let (watcher, wake) = mpsc::channel(1);
         let mut controls = Controls { commands, wake };
-        let emit = |event| {
-            assert!(matches!(event, Problem::Timeout));
+        let session = async {
             assert!(watcher.try_send(()).is_ok());
         };
-        let session = async { Err(DeviceError::PingFailed) };
-        assert_eq!(controls.supervise(session, &emit).await, Trigger::Wake);
+        assert_eq!(controls.supervise(session).await, Trigger::Wake);
     }
 
     #[tokio::test]
-    async fn broken_config_ignores_hardware_arrivals() {
+    async fn broken_config_ignores_system_wake() {
         let (tx, commands) = watch::channel(DaemonCommand::Reconnect);
         let (watcher, wake) = mpsc::channel(1);
         assert!(watcher.try_send(()).is_ok());

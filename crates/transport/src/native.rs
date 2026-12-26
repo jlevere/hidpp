@@ -3,7 +3,7 @@ use std::time::Duration;
 use async_hid::{
     AsyncHidRead, AsyncHidWrite, Device, DeviceEvent, DeviceId, DeviceWriter, HidBackend, HidError,
 };
-use futures_lite::{StreamExt, future::block_on};
+use futures_lite::{Stream, StreamExt, future::block_on, stream};
 use hidpp::report::{LongReport, REPORT_ID_LONG};
 use tokio::sync::{Mutex, broadcast, mpsc};
 
@@ -37,21 +37,60 @@ impl From<HidError> for TransportError {
     }
 }
 
-pub fn watch_arrivals(tx: mpsc::Sender<()>) -> Result<(), TransportError> {
+pub struct Interface(Device);
+
+impl Interface {
+    pub fn path(&self) -> String {
+        path(&self.0.id)
+    }
+
+    pub async fn connect(&self) -> Result<NativeTransport, TransportError> {
+        let (reader, writer) = self.0.open().await?;
+        Ok(NativeTransport::new(reader, writer, self.0.product_id))
+    }
+}
+
+pub enum InterfaceChange {
+    Added(Interface),
+    Removed(String),
+}
+
+pub fn changes() -> Result<impl Stream<Item = InterfaceChange>, TransportError> {
     let backend = HidBackend::default();
-    let mut events = backend.watch()?;
+    let events = backend.watch()?;
+    Ok(stream::unfold(
+        (backend, events),
+        |(backend, mut events)| async move {
+            loop {
+                let change = match events.next().await? {
+                    DeviceEvent::Connected(id) => {
+                        // Collections with the same OS path share a single HID reader.
+                        let Ok(mut devices) = backend.query_devices(&id).await else {
+                            continue;
+                        };
+                        let Some(device) = devices.find(is_hidpp) else {
+                            continue;
+                        };
+                        InterfaceChange::Added(Interface(device))
+                    }
+                    DeviceEvent::Disconnected(id) => InterfaceChange::Removed(path(&id)),
+                };
+                return Some((change, (backend, events)));
+            }
+        },
+    ))
+}
+
+pub fn watch_arrivals(tx: mpsc::Sender<()>) -> Result<(), TransportError> {
+    let events = changes()?;
     tokio::spawn(async move {
+        tokio::pin!(events);
         loop {
             tokio::select! {
                 _ = tx.closed() => break,
                 event = events.next() => match event {
-                    Some(DeviceEvent::Connected(id)) => {
-                        if backend.query_devices(&id).await.is_ok_and(|mut devices| devices.any(|d| is_hidpp(&d))) {
-                            // Multiple HID collections can arrive for the same device.
-                            let _ = tx.try_send(());
-                        }
-                    }
-                    Some(DeviceEvent::Disconnected(_)) => {} // The active reader signals removal.
+                    Some(InterfaceChange::Added(_)) => { let _ = tx.try_send(()); }
+                    Some(InterfaceChange::Removed(_)) => {}
                     None => break,
                 }
             }
@@ -73,6 +112,10 @@ impl NativeEnumerator {
         let backend = HidBackend::default();
         let devices = backend.enumerate().await?.filter(is_hidpp).collect().await;
         Ok(Self { devices })
+    }
+
+    pub fn into_interfaces(self) -> impl Iterator<Item = Interface> {
+        self.devices.into_iter().map(Interface)
     }
 
     pub fn enumerate(&self) -> Vec<DeviceInfo> {
