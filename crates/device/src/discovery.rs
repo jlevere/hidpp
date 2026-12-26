@@ -45,6 +45,21 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
+    pub fn index(&self) -> DeviceIndex {
+        self.responder.index
+    }
+
+    pub async fn connect(
+        transport: Arc<NativeTransport>,
+        index: DeviceIndex,
+    ) -> Result<Self, DeviceError> {
+        let responder = Device::ping(&transport, index).await?;
+        Ok(Self {
+            transport,
+            responder,
+        })
+    }
+
     pub async fn open(self) -> Result<Device, DeviceError> {
         Device::from_ping(self.transport, self.responder).await
     }
@@ -68,14 +83,14 @@ impl Device {
     }
 
     pub async fn discover(
-        transport: NativeTransport,
+        transport: impl Into<Arc<NativeTransport>>,
         index: Option<DeviceIndex>,
     ) -> Result<Vec<Endpoint>, DeviceError> {
+        let transport = transport.into();
         let responders = match index {
             Some(index) => vec![Self::ping(&transport, index).await?],
             None => probe(async |ping| transport.request(&ping).await, false).await?,
         };
-        let transport = Arc::new(transport);
         Ok(responders
             .into_iter()
             .map(|responder| Endpoint {

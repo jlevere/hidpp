@@ -1,6 +1,7 @@
 pub mod error;
 pub mod feature_id;
 pub mod features;
+pub mod receiver;
 pub mod report;
 pub mod types;
 

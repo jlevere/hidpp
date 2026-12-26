@@ -60,3 +60,23 @@ pub fn decode_get_status(report: &LongReport) -> Result<WirelessStatus, DecodeEr
         extra: p[1],
     })
 }
+
+pub fn requests_reconfiguration(report: &LongReport) -> bool {
+    report.is_notification() && report.function_id() == FunctionId(0) && report.params()[1] == 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_explicit_reconfiguration_events_restore_mappings() {
+        let mut report = LongReport::new();
+        report.params_mut()[0] = 1;
+        assert!(!requests_reconfiguration(&report));
+        report.params_mut()[1] = 1;
+        assert!(requests_reconfiguration(&report));
+        report.set_function_sw(FunctionId(0), SoftwareId::DEFAULT);
+        assert!(!requests_reconfiguration(&report));
+    }
+}
