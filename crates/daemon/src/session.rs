@@ -3,7 +3,7 @@ use std::{cell::RefCell, time::Duration};
 use hidpp::report::LongReport;
 use hidpp::types::ControlId;
 use hidpp::{feature_id, features::unified_battery};
-use hidpp_device::{Device, DeviceError};
+use hidpp_device::{Device, DeviceError, Endpoint};
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 
@@ -57,10 +57,6 @@ async fn device_config(cfg: &Config, device: &Device) -> Config {
 }
 
 async fn setup(cfg: &Config, device: &Device) -> (Config, hidpp_ipc::DeviceInfo) {
-    // Prevent system idle sleep during device setup (connect, discover, divert).
-    #[cfg(target_os = "macos")]
-    let _power_guard = crate::platform::PowerAssertion::prevent_idle_sleep("HID++ device setup");
-
     let cfg = device_config(cfg, device).await;
     let name = device.name().to_string();
 
@@ -130,16 +126,34 @@ async fn setup(cfg: &Config, device: &Device) -> (Config, hidpp_ipc::DeviceInfo)
 
 pub(crate) async fn run(
     cfg: &Config,
-    device: Device,
+    endpoint: Endpoint,
     input: &RefCell<action::Input>,
     server: &crate::server::Server,
 ) -> Result<(), DeviceError> {
-    let mut rx = device.subscribe();
+    #[cfg(target_os = "macos")]
+    let guard = crate::platform::PowerAssertion::prevent_idle_sleep("HID++ device setup");
+    let device = endpoint.open().await?;
+    let rx = device.subscribe();
     let (cfg, info) = setup(cfg, &device).await;
+    #[cfg(target_os = "macos")]
+    drop(guard);
     let (session, requests) = server.activate(info);
+    // Notifications may need the same writer as an in-flight RPC. Keep both
+    // futures runnable while either is waiting for a HID transaction.
+    tokio::select! {
+        () = crate::operations::process(&device, &cfg, &session, requests) => Ok(()),
+        result = notifications(&device, &cfg, &session, input, rx) => result,
+    }
+}
+
+async fn notifications(
+    device: &Device,
+    cfg: &Config,
+    session: &crate::server::Session<'_>,
+    input: &RefCell<action::Input>,
+    mut rx: broadcast::Receiver<LongReport>,
+) -> Result<(), DeviceError> {
     let emit = |event| session.publish(event);
-    let commands = crate::operations::process(&device, &cfg, &session, requests);
-    tokio::pin!(commands);
     // Check Accessibility permission early so the user sees the error immediately.
     if !input.borrow_mut().initialize() {
         emit(DaemonEvent::PermissionDenied);
@@ -156,12 +170,11 @@ pub(crate) async fn run(
 
     loop {
         tokio::select! {
-            () = &mut commands => return Ok(()),
             result = rx.recv() => {
                 match result {
                     Ok(report) if !report.is_from(device.device_index()) => continue,
                     Ok(report) => {
-                        match handle_notification(&device, &report, &cfg, &mut gestures, &mut input.borrow_mut(), &emit) {
+                        match handle_notification(device, &report, cfg, &mut gestures, &mut input.borrow_mut(), &emit) {
                             Some(DeadlineUpdate::Arm) => {
                                 xy_deadline = Some(tokio::time::Instant::now() + XY_VALIDATION_WINDOW);
                             }

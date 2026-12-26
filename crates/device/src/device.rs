@@ -1,5 +1,6 @@
+use crate::discovery::Responder;
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::sync::Arc;
 
 use hidpp::error::DecodeError;
 use hidpp::features::{
@@ -9,10 +10,7 @@ use hidpp::features::{
 };
 use hidpp::report::LongReport;
 use hidpp::types::{DeviceIndex, FeatureFlags, FeatureId, FeatureIndex, FunctionId, SoftwareId};
-use hidpp_transport::{
-    TransportError,
-    native::{NativeEnumerator, NativeTransport},
-};
+use hidpp_transport::native::NativeTransport;
 
 /// Error type for device operations.
 #[derive(Debug, thiserror::Error)]
@@ -43,7 +41,7 @@ pub struct FeatureEntry {
 /// Wraps a transport and provides typed access to device features.
 /// All features are discovered automatically on open via FeatureSet enumeration.
 pub struct Device {
-    transport: NativeTransport,
+    transport: Arc<NativeTransport>,
     device_index: DeviceIndex,
     sw_id: SoftwareId,
     protocol_version: (u8, u8),
@@ -53,18 +51,6 @@ pub struct Device {
 }
 
 impl Device {
-    pub async fn open_first(index: Option<DeviceIndex>) -> Result<Self, DeviceError> {
-        let enumerator = NativeEnumerator::discover().await?;
-        let devices = enumerator.enumerate();
-        let info = devices.first().ok_or(TransportError::DeviceNotFound)?;
-        let transport = enumerator.connect(info).await?;
-        let index = match index {
-            Some(index) => index,
-            None => Self::probe_device_index(&transport).await?,
-        };
-        Self::open(transport, index).await
-    }
-
     pub fn device_index(&self) -> DeviceIndex {
         self.device_index
     }
@@ -73,45 +59,19 @@ impl Device {
         self.transport.product_id()
     }
 
-    /// Probe which device index responds to a ping on this transport.
-    ///
-    /// Tries BLE direct (0xFF) first, then receiver slots 1–6.
-    /// Uses a short timeout per probe (300ms) to avoid blocking.
-    /// Each probe uses a distinct sw_id so stale pending requests
-    /// from timed-out probes don't match subsequent responses.
-    pub async fn probe_device_index(
-        transport: &NativeTransport,
-    ) -> Result<DeviceIndex, DeviceError> {
-        for (i, &index) in DeviceIndex::PROBE_ORDER.iter().enumerate() {
-            let sw_id = SoftwareId::new((i as u8 + 1).min(0x0F));
-            let ping = root::encode_ping(index, sw_id);
-            match tokio::time::timeout(Duration::from_millis(300), transport.request(&ping)).await {
-                Ok(Ok(resp)) if root::decode_ping(&resp).is_ok() => {
-                    tracing::info!("probed device index 0x{:02X} — responded", index.0);
-                    return Ok(index);
-                }
-                Ok(Err(err)) if !matches!(err, TransportError::Timeout) => return Err(err.into()),
-                _ => continue,
-            }
-        }
-        Err(DeviceError::PingFailed)
-    }
-
-    /// Connect to a device, ping it, and discover all features.
-    pub async fn open(
-        transport: NativeTransport,
-        device_index: DeviceIndex,
+    pub(super) async fn from_ping(
+        transport: Arc<NativeTransport>,
+        responder: Responder,
     ) -> Result<Self, DeviceError> {
         let sw_id = SoftwareId::DEFAULT;
-
-        // Step 1: Ping to verify the device is alive and get protocol version.
-        let ping_req = root::encode_ping(device_index, sw_id);
-        let ping_resp = transport.request(&ping_req).await?;
-        let protocol_version =
-            root::decode_ping(&ping_resp).map_err(|_| DeviceError::PingFailed)?;
+        let Responder {
+            index: device_index,
+            version: protocol_version,
+        } = responder;
 
         tracing::info!(
-            "Device ping OK, protocol version {}.{}",
+            "Device {:#04X} ping OK, protocol version {}.{}",
+            device_index.0,
             protocol_version.0,
             protocol_version.1,
         );
