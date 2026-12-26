@@ -1,17 +1,18 @@
-use hidpp_device::{Device, DeviceProfile};
+use hidpp_client::Device;
+use hidpp_core::DeviceProfile;
 
 pub(super) async fn show(device: &Device) {
-    println!("Device:   {}", device.name());
-    if let Some(dtype) = device.device_type() {
+    println!("Device:   {}", device.info().name);
+    if let Some(dtype) = device.info().kind {
         println!("Type:     {dtype:?}");
     }
-    let (major, minor) = device.protocol_version();
+    let (major, minor) = device.info().protocol;
     println!("Protocol: HID++ {major}.{minor}");
-    println!("Features: {}", device.features().count());
+    println!("Features: {}", device.info().features.len());
     println!();
 
     // Print features table.
-    for feature in device.features() {
+    for feature in &device.info().features {
         let name = hidpp::feature_id::feature_name(feature.id).unwrap_or("-");
         let flags = if feature
             .flags
@@ -49,7 +50,9 @@ pub(super) async fn show(device: &Device) {
         }
     }
 
-    if device.has_smart_shift() {
+    if device.supports(hidpp::feature_id::SMART_SHIFT)
+        || device.supports(hidpp::feature_id::SMART_SHIFT_TUNABLE_TORQUE)
+    {
         match device.smart_shift_get().await {
             Ok(s) => println!(
                 "SmartShift:  {:?} (auto_disengage={}, torque={})",
@@ -140,7 +143,7 @@ pub(super) async fn show(device: &Device) {
             Ok(controls) => {
                 println!("Buttons:     {} remappable", controls.len());
                 for c in &controls {
-                    let name = DeviceProfile::by_pid(&format!("{:04x}", device.product_id()))
+                    let name = DeviceProfile::by_pid(&format!("{:04x}", device.info().product_id))
                         .and_then(|p| p.button_name(c.cid.0))
                         .unwrap_or("?");
                     let flags = if c.is_divertable() { "divertable" } else { "" };

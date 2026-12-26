@@ -1,5 +1,12 @@
 use futures::Stream;
-use hidpp::DeviceIndex;
+use hidpp::{
+    DeviceIndex,
+    features::{
+        change_host, firmware_info, hires_wheel, hosts_info, smart_shift, special_keys, thumbwheel,
+        unified_battery, wireless_status,
+    },
+    types::{ControlId, FeatureId},
+};
 pub use hidpp_ipc::{
     ButtonChange, DeviceInfo, Failure, Interface, Operation, Problem, Reply, SmartShiftChange,
     Status, WheelChange,
@@ -26,6 +33,8 @@ pub enum Error {
     Daemon(#[from] Failure),
     #[error("device index {0:02X} is not active")]
     WrongDevice(u8),
+    #[error("unexpected response from hidppd")]
+    UnexpectedReply,
 }
 
 impl From<io::Error> for Error {
@@ -101,5 +110,55 @@ impl Device {
             .rpc
             .execute(context::current(), self.info.session, operation)
             .await??)
+    }
+}
+
+macro_rules! query {
+    ($name:ident, $variant:ident, $result:ty) => {
+        pub async fn $name(&self) -> Result<$result, Error> {
+            match self.execute(Operation::$variant).await? {
+                Reply::$variant(value) => Ok(value),
+                _ => Err(Error::UnexpectedReply),
+            }
+        }
+    };
+}
+
+impl Device {
+    pub fn supports(&self, id: FeatureId) -> bool {
+        self.info.features.iter().any(|f| f.id == id)
+    }
+
+    query!(battery_status, Battery, unified_battery::BatteryStatus);
+    query!(dpi_get, Dpi, u16);
+    query!(smart_shift_get, SmartShift, smart_shift::SmartShiftState);
+    query!(hires_wheel_get_mode, Wheel, hires_wheel::WheelMode);
+    query!(
+        thumbwheel_get_status,
+        Thumbwheel,
+        thumbwheel::ThumbwheelStatus
+    );
+    query!(host_info, Host, change_host::HostInfo);
+    query!(firmware_info, Firmware, Vec<firmware_info::EntityInfo>);
+    query!(special_keys_list, Buttons, Vec<special_keys::ControlInfo>);
+    query!(friendly_name, FriendlyName, String);
+    query!(wireless_status, Wireless, wireless_status::WirelessStatus);
+    query!(export_config, Export, String);
+
+    pub async fn host_os_version(&self, i: u8) -> Result<hosts_info::HostOSVersion, Error> {
+        match self.execute(Operation::HostOs(i)).await? {
+            Reply::HostOs(value) => Ok(value),
+            _ => Err(Error::UnexpectedReply),
+        }
+    }
+
+    pub async fn special_key_reporting(
+        &self,
+        id: ControlId,
+    ) -> Result<special_keys::ControlReporting, Error> {
+        match self.execute(Operation::Reporting(id)).await? {
+            Reply::Reporting(value) => Ok(value),
+            _ => Err(Error::UnexpectedReply),
+        }
     }
 }

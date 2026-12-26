@@ -11,8 +11,9 @@ path = "src/main.rs"
 
 [dependencies]
 hidpp = { workspace = true }
-hidpp-transport = { workspace = true }
-hidpp-device = { workspace = true }
+hidpp-client.workspace = true
+hidpp-core.workspace = true
+futures.workspace = true
 clap = { workspace = true }
 tokio = { workspace = true }
 tracing-subscriber = { workspace = true }

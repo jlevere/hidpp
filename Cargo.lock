@@ -1060,9 +1060,10 @@ version = "0.5.2"
 dependencies = [
  "anyhow",
  "clap",
+ "futures",
  "hidpp",
- "hidpp-device",
- "hidpp-transport",
+ "hidpp-client",
+ "hidpp-core",
  "tokio",
  "tracing-subscriber",
 ]

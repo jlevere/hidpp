@@ -1,9 +1,12 @@
 mod info;
 
 use clap::{Parser, Subcommand};
+use futures::StreamExt;
 use hidpp::types::{ControlId, DeviceIndex};
-use hidpp_device::{Device, DeviceProfile};
-use hidpp_transport::native::NativeEnumerator;
+use hidpp_client::{
+    ButtonChange, Client, Device, Operation, Reply, SmartShiftChange, Status, WheelChange,
+};
+use hidpp_core::DeviceProfile;
 
 #[derive(Parser)]
 #[command(name = "hidpp", version, about = "HID++ 2.0 device configuration tool")]
@@ -15,8 +18,7 @@ struct Cli {
     #[arg(short, long, global = true, default_value = "warn")]
     log_level: String,
 
-    /// Override device index (hex: FF for BLE, 01-06 for receiver slots).
-    /// Auto-detected if not specified.
+    /// Require the active device to match this index (hex: FF for BLE, 01-06 for receiver slots).
     #[arg(long, global = true)]
     device_index: Option<DeviceIndex>,
 }
@@ -46,6 +48,12 @@ enum SetSetting {
 enum Command {
     /// List connected HID++ devices.
     List,
+    /// Show daemon health and the active device.
+    Status,
+    /// Print the current daemon state and subsequent changes.
+    Watch,
+    /// Reload the daemon configuration and reconnect.
+    Reconnect,
     /// Show device info, features, and current settings.
     Info,
     /// Get a device setting.
@@ -93,7 +101,16 @@ async fn main() -> anyhow::Result<()> {
     let idx = cli.device_index;
     match cli.command {
         Command::List => cmd_list().await?,
-        Command::Info => info::show(&Device::open_first(idx).await?).await,
+        Command::Status => print_status(Client::connect().await?.status().await?),
+        Command::Watch => {
+            let mut updates = Client::subscribe().await?;
+            while let Some(status) = updates.next().await {
+                print_status(status?);
+            }
+            anyhow::bail!("hidppd disconnected");
+        }
+        Command::Reconnect => Client::connect().await?.reconnect().await?,
+        Command::Info => info::show(&active(idx).await?).await,
         Command::Get { setting } => cmd_get(idx, setting).await?,
         Command::Set { setting, value } => cmd_set(idx, setting, &value).await?,
         Command::Export => cmd_export(idx).await?,
@@ -108,9 +125,37 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn active(idx: Option<DeviceIndex>) -> Result<Device, hidpp_client::Error> {
+    Client::connect().await?.device(idx).await
+}
+
+fn print_status(status: Status) {
+    println!(
+        "hidppd {} | {}",
+        status.version,
+        status.config_path.display()
+    );
+    if let Some(d) = status.active {
+        println!("{} (0x{:02X})", d.name, d.index.0);
+        if let Some(percent) = d.battery_pct {
+            println!("Battery: {percent}%");
+        }
+        if let Some(dpi) = d.dpi {
+            println!("DPI: {dpi}");
+        }
+    } else if status.problem.is_none() {
+        println!("Searching for a device");
+    }
+    if let Some(problem) = status.problem {
+        println!("Status: {problem:?}");
+    }
+    if let Some(last) = status.last_action {
+        println!("Last: {last}");
+    }
+}
+
 async fn cmd_list() -> anyhow::Result<()> {
-    let enumerator = NativeEnumerator::discover().await?;
-    let devices = enumerator.enumerate();
+    let devices = Client::connect().await?.interfaces().await?;
 
     if devices.is_empty() {
         println!("No HID++ devices found.");
@@ -126,7 +171,7 @@ async fn cmd_list() -> anyhow::Result<()> {
 }
 
 async fn cmd_get(idx: Option<DeviceIndex>, setting: GetSetting) -> anyhow::Result<()> {
-    let device = Device::open_first(idx).await?;
+    let device = active(idx).await?;
 
     match setting {
         GetSetting::Battery => {
@@ -176,7 +221,7 @@ async fn cmd_get(idx: Option<DeviceIndex>, setting: GetSetting) -> anyhow::Resul
         GetSetting::Buttons => {
             let controls = device.special_keys_list().await?;
             for c in &controls {
-                let name = DeviceProfile::by_pid(&format!("{:04x}", device.product_id()))
+                let name = DeviceProfile::by_pid(&format!("{:04x}", device.info().product_id))
                     .and_then(|p| p.button_name(c.cid.0))
                     .unwrap_or("?");
                 // Also read current reporting state.
@@ -221,93 +266,55 @@ async fn cmd_get(idx: Option<DeviceIndex>, setting: GetSetting) -> anyhow::Resul
     Ok(())
 }
 
-async fn cmd_set(idx: Option<DeviceIndex>, setting: SetSetting, value: &str) -> anyhow::Result<()> {
-    let device = Device::open_first(idx).await?;
-
-    match setting {
-        SetSetting::Dpi => {
-            let dpi: u16 = value.parse()?;
-            let applied = device.dpi_set(dpi).await?;
-            println!("DPI set to {applied}");
-        }
-        SetSetting::Smartshift => {
-            let mut state = device.smart_shift_get().await?;
-            match value {
-                "free" | "freespin" => {
-                    state.mode = hidpp::features::smart_shift::WheelMode::FreeScroll
-                }
-                "ratchet" => state.mode = hidpp::features::smart_shift::WheelMode::Ratchet,
-                v => {
-                    state.auto_disengage = v.parse()?;
-                }
-            }
-            let applied = device.smart_shift_set(&state).await?;
-            println!(
-                "SmartShift: {:?}, auto_disengage={}, torque={}",
-                applied.mode, applied.auto_disengage, applied.tunable_torque,
-            );
-        }
+fn change(setting: SetSetting, value: &str) -> anyhow::Result<Operation> {
+    use hidpp::features::smart_shift::WheelMode;
+    Ok(match setting {
+        SetSetting::Dpi => Operation::SetDpi(value.parse()?),
+        SetSetting::Smartshift => Operation::SetSmartShift(match value {
+            "free" | "freespin" => SmartShiftChange::Mode(WheelMode::FreeScroll),
+            "ratchet" => SmartShiftChange::Mode(WheelMode::Ratchet),
+            _ => SmartShiftChange::AutoDisengage(value.parse()?),
+        }),
+        SetSetting::Wheel => Operation::SetWheel(match value {
+            "hires" => WheelChange::HighResolution(true),
+            "lowres" => WheelChange::HighResolution(false),
+            "invert" => WheelChange::ToggleInversion,
+            _ => anyhow::bail!("wheel values: hires, lowres, invert"),
+        }),
         SetSetting::Button => {
-            // Format: "CID:action" e.g. "82:divert" or "195:remap:82" or "82:default"
-            let parts: Vec<&str> = value.split(':').collect();
-            let cid: u16 = parts
-                .first()
-                .ok_or_else(|| anyhow::anyhow!("usage: button CID:action"))?
-                .parse()?;
-            let action = parts.get(1).copied().unwrap_or("default");
+            let parts: Vec<_> = value.split(':').collect();
+            let (cid, action) = match parts.as_slice() {
+                [cid] | [cid, "default" | "undivert" | "undivide"] => (cid, ButtonChange::Default),
+                [cid, "divert"] => (cid, ButtonChange::Divert),
+                [cid, "remap", dest] => (cid, ButtonChange::Remap(ControlId(dest.parse()?))),
+                _ => anyhow::bail!("button actions: CID:divert, CID:default, CID:remap:TARGET"),
+            };
+            Operation::SetButton(ControlId(cid.parse()?), action)
+        }
+    })
+}
 
-            match action {
-                "divert" => {
-                    let result = device
-                        .special_key_set_reporting(ControlId(cid), 0x03, ControlId(0), 0)
-                        .await?;
-                    println!("CID {cid}: diverted={}", result.is_diverted());
-                }
-                "undivert" | "undivide" | "default" => {
-                    let result = device
-                        .special_key_set_reporting(ControlId(cid), 0x02, ControlId(cid), 0)
-                        .await?;
-                    println!("CID {cid}: diverted={}", result.is_diverted());
-                }
-                "remap" => {
-                    let target: u16 = parts
-                        .get(2)
-                        .ok_or_else(|| anyhow::anyhow!("usage: button CID:remap:TARGET_CID"))?
-                        .parse()?;
-                    let result = device
-                        .special_key_set_reporting(ControlId(cid), 0x02, ControlId(target), 0)
-                        .await?;
-                    println!("CID {cid}: remapped to CID {}", result.remapped_cid.0);
-                }
-                _ => anyhow::bail!("button actions: divert, default, remap:CID"),
-            }
+async fn cmd_set(idx: Option<DeviceIndex>, setting: SetSetting, value: &str) -> anyhow::Result<()> {
+    let operation = change(setting, value)?;
+    let remap = matches!(operation, Operation::SetButton(_, ButtonChange::Remap(_)));
+    match active(idx).await?.execute(operation).await? {
+        Reply::Dpi(applied) => println!("DPI set to {applied}"),
+        Reply::SmartShift(s) => println!(
+            "SmartShift: {:?}, auto_disengage={}, torque={}",
+            s.mode, s.auto_disengage, s.tunable_torque
+        ),
+        Reply::Wheel(m) => println!("Wheel: hires={} inverted={}", m.high_resolution, m.inverted),
+        Reply::Reporting(r) if remap => {
+            println!("CID {}: remapped to CID {}", r.cid.0, r.remapped_cid.0)
         }
-        SetSetting::Wheel => {
-            let mut mode = device.hires_wheel_get_mode().await?;
-            match value {
-                "hires" => mode.high_resolution = true,
-                "lowres" => mode.high_resolution = false,
-                "invert" => mode.inverted = !mode.inverted,
-                _ => anyhow::bail!("wheel values: hires, lowres, invert"),
-            }
-            let applied = device.hires_wheel_set_mode(&mode).await?;
-            println!(
-                "Wheel: hires={} inverted={}",
-                applied.high_resolution, applied.inverted
-            );
-        }
+        Reply::Reporting(r) => println!("CID {}: diverted={}", r.cid.0, r.is_diverted()),
+        _ => anyhow::bail!("unexpected response to set"),
     }
-
     Ok(())
 }
 
 async fn cmd_export(idx: Option<DeviceIndex>) -> anyhow::Result<()> {
-    let device = Device::open_first(idx).await?;
-    let config = device.export_config().await?;
-    let toml_str = config
-        .to_toml()
-        .map_err(|e| anyhow::anyhow!("TOML serialize error: {e}"))?;
-    print!("{toml_str}");
+    print!("{}", active(idx).await?.export_config().await?);
     Ok(())
 }
 
@@ -321,11 +328,15 @@ async fn cmd_import(idx: Option<DeviceIndex>, file: &str) -> anyhow::Result<()> 
         std::fs::read_to_string(file)?
     };
 
-    let config = hidpp_device::DeviceConfig::from_toml(&toml_str)
-        .map_err(|e| anyhow::anyhow!("TOML parse error: {e}"))?;
-
-    let device = Device::open_first(idx).await?;
-    device.import_config(&config).await?;
+    hidpp_core::DeviceConfig::from_toml(&toml_str)?;
+    let reply = active(idx)
+        .await?
+        .execute(Operation::Import(toml_str))
+        .await?;
+    anyhow::ensure!(
+        matches!(reply, Reply::Applied),
+        "unexpected import response"
+    );
     println!("Config applied.");
     Ok(())
 }
@@ -357,13 +368,22 @@ async fn cmd_raw(
         params.len() <= 16,
         "raw request accepts at most 16 parameter bytes"
     );
-    let device = Device::open_first(idx).await?;
-    let resp = device.raw_request(feature, function, &params).await?;
+    let device = active(idx).await?;
+    let Reply::Raw(resp) = device
+        .execute(Operation::Raw {
+            feature,
+            function,
+            params,
+        })
+        .await?
+    else {
+        anyhow::bail!("unexpected raw response");
+    };
 
     let name = hidpp::feature_id::feature_name(feature).unwrap_or("?");
     println!("Feature: {} ({name}), Function: {function}", feature);
     print!("Response:");
-    for b in resp.params() {
+    for b in resp {
         print!(" {b:02X}");
     }
     println!();
@@ -374,6 +394,19 @@ async fn cmd_raw(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn button_changes_are_typed_before_connecting() {
+        assert!(matches!(
+            change(SetSetting::Button, "83:remap:86"),
+            Ok(Operation::SetButton(
+                ControlId(83),
+                ButtonChange::Remap(ControlId(86))
+            ))
+        ));
+        assert!(change(SetSetting::Button, "83:remap").is_err());
+        assert!(change(SetSetting::Button, "83:default:86").is_err());
+    }
 
     #[test]
     fn accepts_legacy_firmware_alias_and_hex_index() -> Result<(), clap::Error> {
