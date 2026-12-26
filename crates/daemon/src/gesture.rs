@@ -86,10 +86,6 @@ impl GestureTracker {
         (released, pressed)
     }
 
-    pub fn is_active(&self) -> bool {
-        !self.active.is_empty()
-    }
-
     /// Called when a gesture-configured button is pressed.
     pub fn button_pressed(&mut self, cid: u16) {
         debug!(cid, "gesture tracker: started tracking");

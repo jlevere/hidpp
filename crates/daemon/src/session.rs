@@ -1,4 +1,4 @@
-use std::{cell::RefCell, time::Duration};
+use std::cell::RefCell;
 
 use hidpp::report::LongReport;
 use hidpp::types::ControlId;
@@ -27,22 +27,6 @@ use crate::gesture::{self, GestureTracker};
 const DIVERT_FLAGS: u8 = 0x03;
 const DIVERT_RAW_XY_FLAGS: u8 = 0x33;
 
-/// How long after a gesture-button press we wait for the first rawXY
-/// event. If none arrives in this window while the button is still held,
-/// we assume the firmware silently dropped its rawXY divert and re-issue
-/// it. The window only exists during a held press — never a free-running
-/// timer.
-const XY_VALIDATION_WINDOW: Duration = Duration::from_millis(150);
-
-/// Side effect requested by `handle_notification` on the rawXY validation
-/// deadline.
-enum DeadlineUpdate {
-    /// A gesture button was pressed — arm the validation window.
-    Arm,
-    /// rawXY arrived or the button was released — clear the window.
-    Clear,
-}
-
 async fn device_config(cfg: &Config, device: &Device) -> Config {
     if !device.supports(feature_id::SPECIAL_KEYS_V4) || cfg.all_diverted_cids().next().is_none() {
         return Config::default();
@@ -56,22 +40,7 @@ async fn device_config(cfg: &Config, device: &Device) -> Config {
     }
 }
 
-async fn setup(cfg: &Config, device: &Device) -> (Config, hidpp_ipc::DeviceInfo) {
-    let cfg = device_config(cfg, device).await;
-    let name = device.name().to_string();
-
-    // Read initial state for the tray.
-    let battery = if device.supports(feature_id::UNIFIED_BATTERY) {
-        device.battery_status().await.ok()
-    } else {
-        None
-    };
-    let dpi = if device.supports(feature_id::ADJUSTABLE_DPI) {
-        device.dpi_get().await.ok()
-    } else {
-        None
-    };
-
+async fn apply_mappings(cfg: &Config, device: &Device) {
     // Auto-divert configured buttons.
     for cid in cfg.all_diverted_cids() {
         let flags = if cfg.is_gesture_cid(cid) {
@@ -100,6 +69,25 @@ async fn setup(cfg: &Config, device: &Device) -> (Config, hidpp_ipc::DeviceInfo)
             Err(e) => warn!("failed to divert CID {cid}: {e}"),
         }
     }
+}
+
+async fn setup(cfg: &Config, device: &Device) -> (Config, hidpp_ipc::DeviceInfo) {
+    let cfg = device_config(cfg, device).await;
+    let name = device.name().to_string();
+
+    // Read initial state for the tray.
+    let battery = if device.supports(feature_id::UNIFIED_BATTERY) {
+        device.battery_status().await.ok()
+    } else {
+        None
+    };
+    let dpi = if device.supports(feature_id::ADJUSTABLE_DPI) {
+        device.dpi_get().await.ok()
+    } else {
+        None
+    };
+
+    apply_mappings(&cfg, device).await;
 
     let info = hidpp_ipc::DeviceInfo {
         session: 0,
@@ -161,46 +149,32 @@ async fn notifications(
 
     let mut gestures = GestureTracker::new();
 
-    // rawXY validation deadline. Some(t) means a gesture button is held
-    // and we expect rawXY by time t. Cleared by either the first rawXY
-    // (proof divert is live) or the button release. If it fires, the
-    // firmware almost certainly dropped its volatile rawXY divert and
-    // we re-issue divert on all gesture CIDs.
-    let mut xy_deadline: Option<tokio::time::Instant> = None;
-
     loop {
-        tokio::select! {
-            result = rx.recv() => {
-                match result {
-                    Ok(report) if !report.is_from(device.device_index()) => continue,
-                    Ok(report) => {
-                        match handle_notification(device, &report, cfg, &mut gestures, &mut input.borrow_mut(), &emit) {
-                            Some(DeadlineUpdate::Arm) => {
-                                xy_deadline = Some(tokio::time::Instant::now() + XY_VALIDATION_WINDOW);
-                            }
-                            Some(DeadlineUpdate::Clear) => {
-                                xy_deadline = None;
-                            }
-                            None => {}
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(n)) => {
-                        gestures = GestureTracker::new();
-                        xy_deadline = None;
-                        warn!("dropped {n} notifications");
-                    }
-                    Err(broadcast::error::RecvError::Closed) => {
-                        return Ok(());
-                    }
+        match rx.recv().await {
+            Ok(report) if !report.is_from(device.device_index()) => continue,
+            Ok(report) => {
+                let feature = device.feature_id_for_index(report.feature_index());
+                if feature == Some(feature_id::WIRELESS_STATUS)
+                    && hidpp::features::wireless_status::requests_reconfiguration(&report)
+                {
+                    gestures = GestureTracker::new();
+                    apply_mappings(cfg, device).await;
+                } else {
+                    handle_notification(
+                        feature,
+                        &report,
+                        cfg,
+                        &mut gestures,
+                        &mut input.borrow_mut(),
+                        &emit,
+                    );
                 }
             }
-            _ = tokio::time::sleep_until(xy_deadline.unwrap_or_else(tokio::time::Instant::now)), if xy_deadline.is_some() => {
-                xy_deadline = None;
-                warn!("rawXY missing for held gesture button — re-diverting");
-                for &cid in cfg.gestures.keys() {
-                    device.special_key_set_reporting(ControlId(cid), DIVERT_RAW_XY_FLAGS, ControlId(0), 0).await?;
-                }
+            Err(broadcast::error::RecvError::Lagged(n)) => {
+                gestures = GestureTracker::new();
+                warn!("dropped {n} notifications");
             }
+            Err(broadcast::error::RecvError::Closed) => return Ok(()),
         }
     }
 }
@@ -240,20 +214,16 @@ pub(crate) fn format_hex(params: &[u8]) -> String {
         .join(" ")
 }
 
-/// Handle a notification: execute any mapped action, update gesture state,
-/// and report what the caller should do with the rawXY validation deadline.
 fn handle_notification(
-    device: &hidpp_device::Device,
+    feature_id: Option<hidpp::FeatureId>,
     report: &LongReport,
     cfg: &Config,
     gestures: &mut GestureTracker,
     input: &mut action::Input,
     emit: &dyn Fn(DaemonEvent),
-) -> Option<DeadlineUpdate> {
-    let feature_index = report.feature_index();
+) {
     let function_id = report.function_id();
     let params = report.params();
-    let feature_id = device.feature_id_for_index(feature_index);
     let fid = feature_id.map_or(0, |id| id.0);
 
     match fid {
@@ -296,11 +266,9 @@ fn handle_notification(
             }
 
             // Button(s) pressed.
-            let mut arm = false;
             for cid in pressed {
                 if cfg.is_gesture_cid(cid) {
                     gestures.button_pressed(cid);
-                    arm = true;
                 } else if let Some(action) = cfg.buttons.get(&cid) {
                     let desc = action.description();
                     execute_and_notify(
@@ -312,13 +280,6 @@ fn handle_notification(
                     );
                 }
             }
-            if arm {
-                Some(DeadlineUpdate::Arm)
-            } else if !gestures.is_active() {
-                Some(DeadlineUpdate::Clear)
-            } else {
-                None
-            }
         }
 
         // SpecialKeys v4 — diverted rawXY event (fn=1).
@@ -326,7 +287,6 @@ fn handle_notification(
             let dx = i16::from_be_bytes([params[0], params[1]]);
             let dy = i16::from_be_bytes([params[2], params[3]]);
             gestures.feed_raw_xy(dx, dy);
-            Some(DeadlineUpdate::Clear)
         }
 
         // UnifiedBattery — battery status change (push notification).
@@ -335,7 +295,6 @@ fn handle_notification(
                 info!("battery {}%", battery.percentage);
                 emit((&battery).into());
             }
-            None
         }
 
         _ => {
@@ -344,7 +303,6 @@ fn handle_notification(
                 "unhandled notification: feature=0x{fid:04X} fn={} [{hex}]",
                 function_id.0,
             );
-            None
         }
     }
 }
