@@ -99,6 +99,7 @@ pub fn run(config_path: Option<PathBuf>, device_index: Option<DeviceIndex>) -> a
         .enable_all()
         .build()?;
     let daemon_config = cfg_path.clone();
+    let control = cmd_tx.clone();
     std::thread::Builder::new()
         .name("hidppd".into())
         .spawn(move || {
@@ -109,7 +110,7 @@ pub fn run(config_path: Option<PathBuf>, device_index: Option<DeviceIndex>) -> a
             };
             runtime.block_on(async {
                 tokio::select! {
-                    () = hidpp_daemon::run(&daemon_config, device_index, cmd_rx, publish) => {}
+                    result = hidpp_daemon::run(&daemon_config, device_index, control, cmd_rx, publish) => if let Err(e) = result { tracing::error!(%e,"daemon stopped"); },
                     result = shutdown_signal() => {
                         if let Err(error) = result {
                             warn!("shutdown signal handler failed: {error}");
@@ -148,7 +149,7 @@ pub fn run(config_path: Option<PathBuf>, device_index: Option<DeviceIndex>) -> a
     });
 }
 
-async fn shutdown_signal() -> std::io::Result<()> {
+pub(crate) async fn shutdown_signal() -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};

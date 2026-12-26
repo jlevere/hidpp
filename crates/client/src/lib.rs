@@ -42,10 +42,17 @@ pub struct Client(HidppApiClient);
 
 impl Client {
     pub async fn connect() -> Result<Self, Error> {
-        let stream = transport::open(Channel::Rpc).await?;
-        Ok(Self(
-            HidppApiClient::new(Config::default(), transport::framed(stream)).spawn(),
+        Ok(Self::from_rpc(transport::open(Channel::Rpc).await?))
+    }
+
+    pub async fn connect_on(stream: transport::Connection) -> Result<Self, Error> {
+        Ok(Self::from_rpc(
+            transport::open_on(stream, Channel::Rpc).await?,
         ))
+    }
+
+    fn from_rpc(stream: transport::Connection) -> Self {
+        Self(HidppApiClient::new(Config::default(), transport::framed(stream)).spawn())
     }
 
     pub async fn status(&self) -> Result<Status, Error> {

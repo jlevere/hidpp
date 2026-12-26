@@ -3,8 +3,10 @@ mod bridge;
 pub mod config;
 mod gesture;
 mod listen;
+mod operations;
 #[cfg(target_os = "macos")]
 mod platform;
+mod server;
 mod session;
 
 use std::path::Path;
@@ -71,8 +73,28 @@ impl Controls {
 pub async fn run(
     path: &Path,
     index: Option<DeviceIndex>,
+    control: watch::Sender<DaemonCommand>,
     commands: watch::Receiver<DaemonCommand>,
-    emit: impl Fn(DaemonEvent),
+    publish: impl Fn(DaemonEvent),
+) -> std::io::Result<()> {
+    let listener = hidpp_ipc::transport::Listener::bind()?;
+    let server = server::Server::new(&std::path::absolute(path)?, control);
+    let emit = |event| {
+        server.publish(&event);
+        publish(event);
+    };
+    tokio::select! {
+        result = server.listen(listener) => result,
+        () = supervise(path,index,commands,&emit,&server) => Ok(()),
+    }
+}
+
+async fn supervise(
+    path: &Path,
+    index: Option<DeviceIndex>,
+    commands: watch::Receiver<DaemonCommand>,
+    emit: &dyn Fn(DaemonEvent),
+    server: &server::Server,
 ) {
     let (tx, wake) = mpsc::channel(1);
     #[cfg(target_os = "macos")]
@@ -82,12 +104,17 @@ pub async fn run(
     }
     let mut controls = Controls { commands, wake };
     let mut input = action::Input::default();
+    let mut generation = 0;
     loop {
+        generation += 1;
         let trigger = match config::load(path) {
             Ok(cfg) => {
                 emit(DaemonEvent::Reconnecting);
                 controls
-                    .supervise(session::run(&cfg, index, &emit, &mut input), &emit)
+                    .supervise(
+                        session::run(&cfg, index, emit, &mut input, server, generation),
+                        emit,
+                    )
                     .await
             }
             Err(err) => {

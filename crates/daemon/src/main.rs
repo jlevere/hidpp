@@ -44,6 +44,8 @@ struct Cli {
 enum Command {
     /// Run the app (default).
     Run,
+    /// Run the device service without a menu bar.
+    Serve,
     /// Headless mode — log notifications, no UI, no actions.
     Listen,
     /// Print sample config.
@@ -69,6 +71,21 @@ fn main() -> anyhow::Result<()> {
         Command::Listen => {
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(run_listen_only(cli.device_index))
+        }
+        Command::Serve => {
+            let path = cli.config.unwrap_or_else(config::default_config_path);
+            config::create_default(&path)?;
+            let (tx, rx) = tokio::sync::watch::channel(hidpp_daemon::DaemonCommand::Reconnect);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(async {
+                tokio::select! {
+                    result = hidpp_daemon::run(&path,cli.device_index,tx,rx, |_| {}) => result?,
+                    result = desktop::shutdown_signal() => result?,
+                }
+                Ok(())
+            })
         }
         Command::Run => desktop::run(cli.config, cli.device_index),
     }
