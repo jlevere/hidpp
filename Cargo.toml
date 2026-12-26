@@ -1,12 +1,12 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/hidpp",
-    "crates/hidpp-transport",
-    "crates/hidpp-device",
-    "crates/hidpp-cli",
-    "crates/hidpp-web",
-    "crates/hidpp-daemon",
+    "crates/protocol",
+    "crates/transport",
+    "crates/device",
+    "crates/cli",
+    "crates/wasm",
+    "crates/daemon",
 ]
 
 [workspace.package]
@@ -23,9 +23,9 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 # Internal
-hidpp = { path = "crates/hidpp" }
-hidpp-transport = { path = "crates/hidpp-transport" }
-hidpp-device = { path = "crates/hidpp-device" }
+hidpp = { path = "crates/protocol" }
+hidpp-transport = { path = "crates/transport" }
+hidpp-device = { path = "crates/device" }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }

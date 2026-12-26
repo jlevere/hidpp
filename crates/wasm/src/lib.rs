@@ -69,7 +69,7 @@ impl WasmDevice {
     /// Parsed on the JS side for flexibility.
     #[wasm_bindgen(js_name = getDeviceCatalog)]
     pub fn get_device_catalog() -> String {
-        include_str!("../../hidpp-device/data/devices_full.json").to_string()
+        include_str!("../../device/data/devices_full.json").to_string()
     }
 
     /// Connect to an already-granted device (no picker dialog).

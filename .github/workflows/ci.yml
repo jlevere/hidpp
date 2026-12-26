@@ -51,7 +51,7 @@ jobs:
       - uses: oven-sh/setup-bun@v2
 
       - name: Build WASM
-        run: nix develop --command bash -c "wasm-pack build crates/hidpp-web --target web --out-dir ../../web/pkg"
+        run: nix develop --command bash -c "wasm-pack build crates/wasm --target web --out-dir ../../web/pkg"
 
       - name: Check frontend
         working-directory: web

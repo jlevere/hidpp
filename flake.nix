@@ -177,7 +177,7 @@
             echo "logi-re workbench"
             echo ""
             echo "RE:    rizin <binary>  |  r2 <binary>"
-            echo "Rust:  cargo build  |  cargo test  |  wasm-pack build crates/hidpp-web"
+            echo "Rust:  cargo build  |  cargo test  |  wasm-pack build crates/wasm"
             echo "Nix:   nix build .#app  |  nix build .#daemon  |  nix build .#cli"
             echo ""
           '';
