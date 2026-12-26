@@ -1,6 +1,9 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/core",
+    "crates/ipc",
+    "crates/client",
     "crates/protocol",
     "crates/transport",
     "crates/device",
@@ -9,7 +12,7 @@ members = [
     "crates/daemon",
 ]
 
-default-members = ["crates/cli", "crates/daemon", "crates/device", "crates/protocol", "crates/transport"]
+default-members = ["crates/core", "crates/ipc", "crates/client", "crates/cli", "crates/daemon", "crates/device", "crates/protocol", "crates/transport"]
 
 [workspace.package]
 version = "0.5.2"
@@ -35,6 +38,9 @@ missing_errors_doc = "allow"
 
 [workspace.dependencies]
 # Internal
+hidpp-core = { path = "crates/core" }
+hidpp-ipc = { path = "crates/ipc" }
+hidpp-client = { path = "crates/client" }
 hidpp = { path = "crates/protocol" }
 hidpp-transport = { path = "crates/transport" }
 hidpp-device = { path = "crates/device" }
@@ -49,6 +55,8 @@ thiserror = "2"
 anyhow = "1"
 
 # Async
+tarpc = { version = "0.38", features = ["tokio1", "serde-transport", "serde-transport-bincode"] }
+futures = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 async-trait = "0.1"
 futures-core = "0.3"

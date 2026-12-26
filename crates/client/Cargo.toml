@@ -1,0 +1,15 @@
+[package]
+name = "hidpp-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hidpp-ipc.workspace = true
+hidpp.workspace = true
+thiserror.workspace = true
+tarpc.workspace = true
+futures.workspace = true
+
+[lints]
+workspace = true
