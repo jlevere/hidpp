@@ -64,14 +64,22 @@ pub(crate) async fn run(
         #[cfg(target_os = "macos")]
         let guard = crate::platform::PowerAssertion::prevent_idle_sleep("HID++ discovery");
         let transport = interface.connect().await?;
-        let slot = match index {
-            Some(slot) => slot,
-            None => Device::probe_device_index(&transport).await?,
-        };
-        let device = Device::open(transport, slot).await?;
+        let endpoints = Device::discover(transport, index).await?;
         #[cfg(target_os = "macos")]
         drop(guard);
-        session::run(cfg, device, input, server).await
+        let mut sessions: FuturesUnordered<_> = endpoints
+            .into_iter()
+            .map(|endpoint| session::run(cfg, endpoint, input, server))
+            .collect();
+        while let Some(result) = sessions.next().await {
+            if let Err(error) = result {
+                if sessions.is_empty() {
+                    return Err(error);
+                }
+                warn!(%error, "receiver slot failed");
+            }
+        }
+        Ok(())
     };
     match NativeEnumerator::discover().await {
         Ok(snapshot) => {
