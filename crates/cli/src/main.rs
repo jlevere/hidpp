@@ -155,6 +155,9 @@ fn print_status(status: Status) {
     }
     for d in status.devices {
         print_device(&d);
+        if let Some(error) = d.profile_error {
+            println!("Profile error: {error}");
+        }
         if let Some(percent) = d.battery_pct {
             println!("Battery: {percent}%");
         }
@@ -171,8 +174,16 @@ fn print_status(status: Status) {
 }
 
 fn print_device(device: &hidpp_client::DeviceInfo) {
+    let unit = device
+        .unit_id
+        .map_or_else(|| "unavailable".to_owned(), |id| format!("{id:08X}"));
+    let profile = if device.has_profile {
+        "device"
+    } else {
+        "default"
+    };
     println!(
-        "{} (0x{:02X})  --session {}",
+        "{} (0x{:02X})  unit {unit}  profile {profile}  --session {}",
         device.name, device.index.0, device.session
     );
 }

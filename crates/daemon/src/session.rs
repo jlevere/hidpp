@@ -9,7 +9,7 @@ use tracing::{debug, info, warn};
 
 use crate::action::{self, ActionOutcome};
 use crate::bridge::DaemonEvent;
-use crate::config::Config;
+use crate::config::{Config, Profile, Profiles};
 use crate::gesture::{self, GestureTracker};
 
 /// Divert flag constants for SetCtrlIdReporting (0x1B04 fn3).
@@ -40,7 +40,16 @@ async fn device_config(cfg: &Config, device: &Device) -> Config {
     }
 }
 
-async fn apply_mappings(cfg: &Config, device: &Device) {
+async fn configure(
+    cfg: &Config,
+    profile: &Profile,
+    device: &Device,
+) -> (Option<u16>, Option<String>) {
+    let mut dpi = None;
+    let mut errors = Vec::new();
+    if let Err(error) = crate::settings::apply(device, profile, &mut dpi).await {
+        errors.push(error.to_string());
+    }
     // Auto-divert configured buttons.
     for cid in cfg.all_diverted_cids() {
         let flags = if cfg.is_gesture_cid(cid) {
@@ -52,27 +61,33 @@ async fn apply_mappings(cfg: &Config, device: &Device) {
             .special_key_set_reporting(ControlId(cid), flags, ControlId(0), 0)
             .await
         {
-            Ok(r) => {
-                let mode = if cfg.is_gesture_cid(cid) {
-                    if r.is_diverted() && r.raw_xy_enabled() {
-                        "diverted+rawXY"
-                    } else {
-                        "divert+rawXY failed"
-                    }
-                } else if r.is_diverted() {
-                    "diverted"
-                } else {
-                    "divert failed"
-                };
-                info!("CID {cid} (0x{cid:04X}): {mode}");
+            Ok(r) if r.is_diverted() && (!cfg.is_gesture_cid(cid) || r.raw_xy_enabled()) => {
+                debug!(cid, "diverted control");
             }
-            Err(e) => warn!("failed to divert CID {cid}: {e}"),
+            Ok(_) => errors.push(format!("device rejected diversion of CID {cid}")),
+            Err(e) => errors.push(format!("CID {cid}: {e}")),
         }
     }
+    let error = (!errors.is_empty()).then(|| errors.join(", "));
+    if let Some(error) = &error {
+        warn!(%error, name = device.name(), "could not apply all settings");
+    }
+    (dpi, error)
 }
 
-async fn setup(cfg: &Config, device: &Device) -> (Config, hidpp_ipc::DeviceInfo) {
-    let cfg = device_config(cfg, device).await;
+async fn setup<'a>(
+    profiles: &'a Profiles,
+    device: &Device,
+) -> (&'a Profile, Config, hidpp_ipc::DeviceInfo) {
+    let unit_id = match device.unit_id().await {
+        Ok(id) => id,
+        Err(error) => {
+            warn!(%error, "could not read unit ID, using default mappings");
+            None
+        }
+    };
+    let (profile, has_profile) = profiles.resolve(unit_id);
+    let cfg = device_config(&profile.mappings, device).await;
     let name = device.name().to_string();
 
     // Read initial state for the tray.
@@ -81,15 +96,12 @@ async fn setup(cfg: &Config, device: &Device) -> (Config, hidpp_ipc::DeviceInfo)
     } else {
         None
     };
-    let dpi = if device.supports(feature_id::ADJUSTABLE_DPI) {
-        device.dpi_get().await.ok()
-    } else {
-        None
-    };
-
-    apply_mappings(&cfg, device).await;
+    let (dpi, profile_error) = configure(&cfg, profile, device).await;
 
     let info = hidpp_ipc::DeviceInfo {
+        unit_id,
+        has_profile,
+        profile_error,
         session: 0,
         index: device.device_index(),
         product_id: device.product_id(),
@@ -109,11 +121,11 @@ async fn setup(cfg: &Config, device: &Device) -> (Config, hidpp_ipc::DeviceInfo)
         charging: battery.map(|b| b.charging == unified_battery::ChargingStatus::Charging),
         dpi,
     };
-    (cfg, info)
+    (profile, cfg, info)
 }
 
 pub(crate) async fn run(
-    cfg: &Config,
+    profiles: &Profiles,
     endpoint: Endpoint,
     input: &RefCell<action::Input>,
     server: &crate::server::Server,
@@ -122,7 +134,7 @@ pub(crate) async fn run(
     let guard = crate::platform::PowerAssertion::prevent_idle_sleep("HID++ device setup");
     let device = endpoint.open().await?;
     let rx = device.subscribe();
-    let (cfg, info) = setup(cfg, &device).await;
+    let (profile, cfg, info) = setup(profiles, &device).await;
     #[cfg(target_os = "macos")]
     drop(guard);
     let (session, requests) = server.activate(info);
@@ -130,13 +142,14 @@ pub(crate) async fn run(
     // futures runnable while either is waiting for a HID transaction.
     tokio::select! {
         () = crate::operations::process(&device, &cfg, &session, requests) => Ok(()),
-        result = notifications(&device, &cfg, &session, input, rx) => result,
+        result = notifications(&device, &cfg, profile, &session, input, rx) => result,
     }
 }
 
 async fn notifications(
     device: &Device,
     cfg: &Config,
+    profile: &Profile,
     session: &crate::server::Session<'_>,
     input: &RefCell<action::Input>,
     mut rx: broadcast::Receiver<LongReport>,
@@ -158,7 +171,8 @@ async fn notifications(
                     && hidpp::features::wireless_status::requests_reconfiguration(&report)
                 {
                     gestures = GestureTracker::new();
-                    apply_mappings(cfg, device).await;
+                    let (dpi, error) = configure(cfg, profile, device).await;
+                    emit(DaemonEvent::Profile { dpi, error });
                 } else {
                     handle_notification(
                         feature,

@@ -60,6 +60,13 @@ pub fn decode_get_entity_count(report: &LongReport) -> Result<u8, DecodeError> {
     Ok(report.params()[0])
 }
 
+pub fn decode_unit_id(report: &LongReport) -> Result<Option<u32>, DecodeError> {
+    report.check_error()?;
+    let p = report.params();
+    let id = u32::from_be_bytes([p[1], p[2], p[3], p[4]]);
+    Ok((id != 0 && id != u32::MAX).then_some(id))
+}
+
 /// Function 1: GetFwInfo
 pub fn encode_get_fw_info(
     device: DeviceIndex,
@@ -117,5 +124,23 @@ mod tests {
         assert_eq!(info.version_major, 0x12);
         assert_eq!(info.version_minor, 0x34);
         assert_eq!(info.build, 0x0042);
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    #[test]
+    fn unit_id_excludes_entity_count_and_unprogrammed_ids() -> Result<(), DecodeError> {
+        let mut report = LongReport::new();
+        assert_eq!(decode_unit_id(&report)?, None);
+        report.params_mut()[..6].copy_from_slice(&[3, 0, 0x12, 0xab, 0xcd, 7]);
+        assert_eq!(decode_unit_id(&report)?, Some(0x0012abcd));
+        report.params_mut()[1..5].fill(0xff);
+        assert_eq!(decode_unit_id(&report)?, None);
+        report.as_bytes_mut()[2] = 0xff;
+        assert!(decode_unit_id(&report).is_err());
+        Ok(())
     }
 }

@@ -96,6 +96,13 @@ impl Session<'_> {
                     info.battery_pct = Some(percentage);
                     info.charging = Some(charging);
                 }
+                DaemonEvent::Profile { dpi, error } => {
+                    if info.dpi == dpi && info.profile_error == error {
+                        return false;
+                    }
+                    info.dpi = dpi;
+                    info.profile_error = error;
+                }
                 DaemonEvent::Dpi(value) => {
                     if info.dpi == value {
                         return false;
@@ -269,6 +276,9 @@ mod tests {
     fn example() -> hidpp_ipc::DeviceInfo {
         hidpp_ipc::DeviceInfo {
             session: 0,
+            unit_id: Some(0x0012abcd),
+            has_profile: false,
+            profile_error: None,
             index: hidpp::DeviceIndex::BLE_DIRECT,
             product_id: 1,
             name: "Test mouse".into(),

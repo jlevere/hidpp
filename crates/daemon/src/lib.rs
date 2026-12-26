@@ -9,6 +9,7 @@ mod operations;
 mod platform;
 mod server;
 mod session;
+mod settings;
 
 use std::{cell::RefCell, path::Path};
 

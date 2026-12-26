@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use anyhow::Context;
 use serde::Deserialize;
 
 pub const SAMPLE_CONFIG: &str = r#"# hidppd config — maps diverted buttons and gestures to actions.
@@ -46,17 +47,75 @@ left = "ctrl+left"
 right = "ctrl+right"
 "#;
 
-/// Raw config as deserialized from TOML (string keys).
-#[derive(Debug, Deserialize, Default)]
-struct RawConfig {
-    #[serde(default)]
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct RawFile {
     buttons: HashMap<String, Action>,
-    #[serde(default)]
     gestures: HashMap<String, GestureConfig>,
+    devices: HashMap<String, RawProfile>,
 }
 
-/// Top-level daemon config with parsed CID keys.
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct RawProfile {
+    inherit: Option<bool>,
+    buttons: HashMap<String, Action>,
+    gestures: HashMap<String, GestureConfig>,
+    dpi: Option<std::num::NonZeroU16>,
+    wheel: Option<Wheel>,
+    smartshift: Option<SmartShift>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Wheel {
+    pub high_resolution: Option<bool>,
+    pub inverted: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ShiftMode {
+    Ratchet,
+    Freespin,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SmartShift {
+    pub mode: Option<ShiftMode>,
+    pub auto_disengage: Option<u8>,
+    pub torque: Option<u8>,
+}
+
 #[derive(Debug, Default)]
+pub(crate) struct Profile {
+    pub mappings: Config,
+    pub dpi: Option<u16>,
+    pub wheel: Option<Wheel>,
+    pub smartshift: Option<SmartShift>,
+}
+
+#[derive(Debug, Default)]
+pub struct Profiles {
+    defaults: Profile,
+    devices: HashMap<u32, Profile>,
+}
+
+impl Profiles {
+    pub(crate) fn resolve(&self, unit: Option<u32>) -> (&Profile, bool) {
+        match unit.and_then(|id| self.devices.get(&id)) {
+            Some(profile) => (profile, true),
+            None => (&self.defaults, false),
+        }
+    }
+
+    pub fn device_count(&self) -> usize {
+        self.devices.len()
+    }
+}
+
+#[derive(Debug, Default, Clone)]
 pub struct Config {
     /// Map of CID → action for simple button diversion.
     pub buttons: HashMap<u16, Action>,
@@ -65,6 +124,17 @@ pub struct Config {
 }
 
 impl Config {
+    fn overlay(&mut self, other: Self) {
+        for (cid, action) in other.buttons {
+            self.gestures.remove(&cid);
+            self.buttons.insert(cid, action);
+        }
+        for (cid, gesture) in other.gestures {
+            self.buttons.remove(&cid);
+            self.gestures.insert(cid, gesture);
+        }
+    }
+
     pub(crate) fn for_controls(&self, controls: impl Iterator<Item = u16>) -> Self {
         let mut config = Self::default();
         for cid in controls {
@@ -94,6 +164,7 @@ impl Config {
 
 /// Gesture configuration for a single button.
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct GestureConfig {
     pub up: Option<Action>,
     pub down: Option<Action>,
@@ -117,7 +188,7 @@ enum RawAction {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 enum ExplicitAction {
     Keystroke { keys: String },
     Command { run: String },
@@ -167,10 +238,58 @@ pub fn default_config_path() -> PathBuf {
         .join("config.toml")
 }
 
-/// Parse a TOML string into a Config.
-fn parse(content: &str) -> anyhow::Result<Config> {
-    let raw: RawConfig = toml::from_str(content)?;
+fn parse(content: &str) -> anyhow::Result<Profiles> {
+    let raw: RawFile = toml::from_str(content)?;
+    let defaults = Profile {
+        mappings: mappings(raw.buttons, raw.gestures)?,
+        ..Profile::default()
+    };
+    let mut devices = HashMap::new();
+    for (key, profile) in raw.devices {
+        anyhow::ensure!(
+            key.len() == 8 && key.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid device ID {key:?}, expected eight hex digits from 'hidpp list'"
+        );
+        let unit = u32::from_str_radix(&key, 16)?;
+        anyhow::ensure!(unit != 0 && unit != u32::MAX, "unusable device ID {key}");
+        let mut resolved = if profile.inherit.unwrap_or(true) {
+            defaults.mappings.clone()
+        } else {
+            Config::default()
+        };
+        if let Some(shift) = &profile.smartshift {
+            anyhow::ensure!(
+                shift.auto_disengage.is_some() || shift.torque.is_some() || shift.mode.is_some(),
+                "empty SmartShift settings for device {key}"
+            );
+        }
+        if let Some(wheel) = &profile.wheel {
+            anyhow::ensure!(
+                wheel.inverted.is_some() || wheel.high_resolution.is_some(),
+                "empty wheel settings for device {key}"
+            );
+        }
+        let overrides = mappings(profile.buttons, profile.gestures)
+            .with_context(|| format!("invalid profile for device {key}"))?;
+        resolved.overlay(overrides);
+        let profile = Profile {
+            mappings: resolved,
+            dpi: profile.dpi.map(|v| v.get()),
+            wheel: profile.wheel,
+            smartshift: profile.smartshift,
+        };
+        anyhow::ensure!(
+            devices.insert(unit, profile).is_none(),
+            "duplicate device ID {key}"
+        );
+    }
+    Ok(Profiles { defaults, devices })
+}
 
+fn mappings(
+    buttons: HashMap<String, Action>,
+    gestures: HashMap<String, GestureConfig>,
+) -> anyhow::Result<Config> {
     fn parse_cids<T>(entries: HashMap<String, T>) -> anyhow::Result<HashMap<u16, T>> {
         let mut result = HashMap::with_capacity(entries.len());
         for (key, value) in entries {
@@ -183,8 +302,8 @@ fn parse(content: &str) -> anyhow::Result<Config> {
         Ok(result)
     }
 
-    let buttons = parse_cids(raw.buttons)?;
-    let gestures = parse_cids(raw.gestures)?;
+    let buttons = parse_cids(buttons)?;
+    let gestures = parse_cids(gestures)?;
     for (cid, gesture) in &gestures {
         anyhow::ensure!(
             gesture.threshold > 0,
@@ -220,20 +339,25 @@ pub fn create_default(path: &Path) -> std::io::Result<bool> {
 }
 
 /// Load config from a TOML file. Returns default config if file doesn't exist.
-pub fn load(path: &Path) -> anyhow::Result<Config> {
+pub fn load(path: &Path) -> anyhow::Result<Profiles> {
     if !path.exists() {
         tracing::info!("no config at {}, using defaults", path.display());
-        return Ok(Config::default());
+        return Ok(Profiles::default());
     }
 
-    let content = std::fs::read_to_string(path)?;
+    read(path)
+}
+
+pub fn read(path: &Path) -> anyhow::Result<Profiles> {
+    let content =
+        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
     let config = parse(&content)?;
 
     tracing::debug!(
         "loaded config from {} ({} buttons, {} gestures)",
         path.display(),
-        config.buttons.len(),
-        config.gestures.len(),
+        config.defaults.mappings.buttons.len(),
+        config.defaults.mappings.gestures.len(),
     );
     Ok(config)
 }
@@ -242,6 +366,68 @@ pub fn load(path: &Path) -> anyhow::Result<Config> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profiles_override_individual_cids_without_mutating_defaults() -> anyhow::Result<()> {
+        let profiles = parse(
+            r#"
+            [buttons]
+            83 = "a"
+            86 = "b"
+            [gestures.195]
+            tap = "c"
+            [devices.0012abcd]
+            dpi = 1500
+            wheel.inverted = true
+            smartshift.mode = "ratchet"
+            [devices.0012abcd.gestures.83]
+            tap = "d"
+            [devices.0012abcd.buttons]
+            195 = "e"
+            [devices.10000000]
+            inherit = false
+            [devices.10000000.buttons]
+            83 = "f"
+        "#,
+        )?;
+        let (first, specific) = profiles.resolve(Some(0x0012abcd));
+        assert!(specific);
+        assert_eq!(first.dpi, Some(1500));
+        assert_eq!(first.mappings.buttons[&86].description(), "b");
+        assert_eq!(first.mappings.buttons[&195].description(), "e");
+        assert!(first.mappings.is_gesture_cid(83));
+        assert!(!first.mappings.buttons.contains_key(&83));
+        assert!(!first.mappings.is_gesture_cid(195));
+        let (second, _) = profiles.resolve(Some(0x10000000));
+        assert_eq!(second.mappings.buttons[&83].description(), "f");
+        assert_eq!(second.mappings.all_diverted_cids().count(), 1);
+        for id in [None, Some(0x88888888)] {
+            let (default, specific) = profiles.resolve(id);
+            assert!(!specific);
+            assert_eq!(default.dpi, None);
+            assert_eq!(default.mappings.buttons[&83].description(), "a");
+            assert!(default.mappings.is_gesture_cid(195));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn validate_all_profiles_before_opening_devices() {
+        for invalid in [
+            "[devices.01]",
+            "[devices.FFFFFFFF]",
+            "[devices.00000000]",
+            "[devices.0123abcd]\n[devices.0123ABCD]",
+            "[devices.0123abcd]\ndpi=0",
+            "[devices.0123abcd]\ndip=1500",
+            "[devices.0123abcd]\nsmartshift.mode='bad'",
+            "[devices.0123abcd]\nbuttons.83='a'\ngestures.83.tap='b'",
+            "[devices.0123abcd]\ngestures.195.threshold=-1",
+            "[devices.0123abcd]\ngestures.195.tapp='a'",
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
+    }
 
     #[test]
     fn validates_actions_before_diverting_buttons() -> anyhow::Result<()> {
@@ -254,7 +440,7 @@ mod tests {
         }
         let cfg = parse(
             "[buttons]\n83={ type='keystroke', keys='ctrl+q' }\n86={ type='command', run='echo ok' }",
-        )?;
+        )?.defaults.mappings;
         assert_eq!(cfg.buttons[&83].description(), "ctrl+q");
         assert_eq!(cfg.buttons[&86].description(), "echo ok");
         parse(SAMPLE_CONFIG)?;
@@ -275,7 +461,7 @@ mod tests {
 
     #[test]
     fn mappings_follow_each_devices_advertised_controls() -> anyhow::Result<()> {
-        let config = parse(SAMPLE_CONFIG)?;
+        let config = parse(SAMPLE_CONFIG)?.defaults.mappings;
         let mouse = config.for_controls([83, 195, 1000].into_iter());
         let keyboard = config.for_controls([1000].into_iter());
         assert!(mouse.buttons.contains_key(&83));
@@ -303,7 +489,9 @@ tap = "playpause"
 threshold = 75
 "#,
         )
-        .unwrap();
+        .unwrap()
+        .defaults
+        .mappings;
         assert_eq!(config.buttons.len(), 2);
         assert_eq!(config.gestures.len(), 1);
         assert!(config.is_gesture_cid(195));
@@ -323,7 +511,9 @@ threshold = 75
 up = "ctrl+up"
 "#,
         )
-        .unwrap();
+        .unwrap()
+        .defaults
+        .mappings;
         assert_eq!(config.gestures[&195].threshold, 50);
     }
 
@@ -338,7 +528,9 @@ up = "ctrl+up"
 up = "ctrl+up"
 "#,
         )
-        .unwrap();
+        .unwrap()
+        .defaults
+        .mappings;
         let cids: Vec<u16> = config.all_diverted_cids().collect();
         assert!(cids.contains(&83));
         assert!(cids.contains(&195));

@@ -46,6 +46,8 @@ enum Command {
     Run,
     /// Headless mode — log notifications, no UI, no actions.
     Listen,
+    /// Validate default mappings and all device profiles without opening hardware.
+    CheckConfig,
     /// Print sample config.
     SampleConfig,
 }
@@ -62,6 +64,15 @@ fn main() -> anyhow::Result<()> {
     }));
 
     match cli.command.unwrap_or(Command::Run) {
+        Command::CheckConfig => {
+            let path = cli.config.unwrap_or_else(config::default_config_path);
+            let cfg = config::read(&path)?;
+            println!(
+                "Valid configuration, {} device profiles",
+                cfg.device_count()
+            );
+            Ok(())
+        }
         Command::SampleConfig => {
             print!("{}", config::SAMPLE_CONFIG);
             Ok(())
