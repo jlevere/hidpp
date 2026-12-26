@@ -18,15 +18,7 @@ pub enum DaemonEvent {
     Error(Problem),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Problem {
-    Config,
-    NoDevice,
-    Timeout,
-    InputMonitoring,
-    Accessibility,
-    Connection,
-}
+pub use hidpp_ipc::Problem;
 
 /// Commands sent from the tray UI to the background daemon thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

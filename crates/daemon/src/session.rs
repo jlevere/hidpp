@@ -47,7 +47,16 @@ async fn setup(
     cfg: &Config,
     index_override: Option<DeviceIndex>,
     emit: &dyn Fn(DaemonEvent),
-) -> Result<(Device, broadcast::Receiver<LongReport>), DeviceError> {
+    server: &crate::server::Server,
+    generation: u64,
+) -> Result<
+    (
+        Device,
+        broadcast::Receiver<LongReport>,
+        tokio::sync::mpsc::Receiver<crate::server::Request>,
+    ),
+    DeviceError,
+> {
     // Prevent system idle sleep during device setup (connect, discover, divert).
     #[cfg(target_os = "macos")]
     let _power_guard = crate::platform::PowerAssertion::prevent_idle_sleep("HID++ device setup");
@@ -67,12 +76,6 @@ async fn setup(
     } else {
         None
     };
-
-    emit(DaemonEvent::Connected {
-        name,
-        battery_pct,
-        dpi,
-    });
 
     // Auto-divert configured buttons.
     if device.supports(feature_id::SPECIAL_KEYS_V4) {
@@ -105,7 +108,32 @@ async fn setup(
         }
     }
 
-    Ok((device, rx))
+    let requests = server.activate(hidpp_ipc::DeviceInfo {
+        session: generation,
+        index: device.device_index(),
+        product_id: device.product_id(),
+        name: name.clone(),
+        kind: device.device_type().copied(),
+        protocol: device.protocol_version(),
+        features: device
+            .features()
+            .map(|f| hidpp_ipc::Feature {
+                id: f.id,
+                index: f.index,
+                flags: f.flags,
+                version: f.version,
+            })
+            .collect(),
+        battery_pct,
+        charging: None,
+        dpi,
+    });
+    emit(DaemonEvent::Connected {
+        name,
+        battery_pct,
+        dpi,
+    });
+    Ok((device, rx, requests))
 }
 
 pub(crate) async fn run(
@@ -113,8 +141,12 @@ pub(crate) async fn run(
     index_override: Option<DeviceIndex>,
     emit: &dyn Fn(DaemonEvent),
     input: &mut action::Input,
+    server: &crate::server::Server,
+    generation: u64,
 ) -> Result<(), DeviceError> {
-    let (device, mut rx) = setup(cfg, index_override, emit).await?;
+    let (device, mut rx, requests) = setup(cfg, index_override, emit, server, generation).await?;
+    let commands = crate::operations::process(&device, cfg, server, requests);
+    tokio::pin!(commands);
     // Check Accessibility permission early so the user sees the error immediately.
     if !input.initialize() {
         emit(DaemonEvent::Error(Problem::Accessibility));
@@ -131,6 +163,7 @@ pub(crate) async fn run(
 
     loop {
         tokio::select! {
+            () = &mut commands => return Ok(()),
             result = rx.recv() => {
                 match result {
                     Ok(report) if !report.is_from(device.device_index()) => continue,

@@ -73,8 +73,11 @@ pub async fn accept_channel(io: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> i
 }
 
 pub async fn open(channel: Channel) -> io::Result<Connection> {
+    open_on(connect().await?, channel).await
+}
+
+pub async fn open_on(mut io: Connection, channel: Channel) -> io::Result<Connection> {
     tokio::time::timeout(Duration::from_secs(3), async {
-        let mut io = connect().await?;
         negotiate(&mut io).await?;
         io.write_u8(channel as u8).await?;
         Ok(io)

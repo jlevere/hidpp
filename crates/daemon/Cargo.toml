@@ -15,6 +15,9 @@ default = ["desktop"]
 desktop = ["dep:tao", "dep:tray-icon", "dep:muda", "dep:clap", "dep:tracing-subscriber", "dep:tracing-oslog"]
 
 [dependencies]
+hidpp-ipc.workspace = true
+tarpc.workspace = true
+futures.workspace = true
 hidpp = { workspace = true }
 hidpp-transport = { workspace = true }
 hidpp-device = { workspace = true }
@@ -39,3 +42,6 @@ tracing-oslog = { version = "0.3", optional = true }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+hidpp-client.workspace = true
