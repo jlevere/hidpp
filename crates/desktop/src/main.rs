@@ -143,7 +143,11 @@ async fn session(
             }
             command = reconnect.recv() => {
                 if command.is_none() {return Ok(());}
-                client.reconnect().await?;
+                match client.reconnect().await {
+                    Ok(()) => {}
+                    Err(Error::Daemon(error)) => tracing::warn!(%error, "reload rejected"),
+                    Err(error) => return Err(error.into()),
+                }
             }
         }
     }

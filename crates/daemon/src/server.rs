@@ -19,7 +19,10 @@ use tokio::{
     task::JoinSet,
 };
 
-use crate::{DaemonCommand, DaemonEvent, Problem};
+use crate::{
+    DaemonEvent, Problem,
+    config::{self, Profiles},
+};
 
 pub(crate) struct Request {
     pub operation: Operation,
@@ -35,6 +38,7 @@ struct Published {
     config_path: PathBuf,
     sessions: BTreeMap<u64, Active>,
     problem: Option<Problem>,
+    config_error: bool,
     last_action: Option<(u64, String)>,
     next_id: u64,
 }
@@ -45,7 +49,11 @@ impl Published {
             version: env!("CARGO_PKG_VERSION").into(),
             config_path: self.config_path.clone(),
             devices: self.sessions.values().map(|s| s.info.clone()).collect(),
-            problem: self.problem,
+            problem: if self.config_error {
+                Some(Problem::Config)
+            } else {
+                self.problem
+            },
             last_action: self.last_action.as_ref().map(|(_, text)| text.clone()),
         }
     }
@@ -54,7 +62,7 @@ impl Published {
 #[derive(Clone)]
 pub(crate) struct Server {
     state: watch::Sender<Published>,
-    control: watch::Sender<DaemonCommand>,
+    control: mpsc::Sender<Box<Profiles>>,
 }
 
 // The device task owns this registration. Cancellation removes the command
@@ -120,11 +128,12 @@ impl Session<'_> {
 }
 
 impl Server {
-    pub fn new(path: &Path, control: watch::Sender<DaemonCommand>) -> Self {
+    pub fn new(path: &Path, control: mpsc::Sender<Box<Profiles>>) -> Self {
         let state = Published {
             config_path: path.to_owned(),
             sessions: BTreeMap::new(),
             problem: None,
+            config_error: false,
             last_action: None,
             // Start each daemon in a fresh range so a saved CLI selector
             // doesn't normally refer to a different device across restarts.
@@ -155,6 +164,11 @@ impl Server {
             }
         });
         (session, rx)
+    }
+
+    pub fn config_error(&self, invalid: bool) {
+        self.state
+            .send_if_modified(|s| std::mem::replace(&mut s.config_error, invalid) != invalid);
     }
 
     pub fn idle(&self, problem: Option<Problem>) {
@@ -234,10 +248,20 @@ impl HidppApi for Server {
     }
 
     async fn reconnect(self, _: Context) -> Result<(), Failure> {
-        let sent = self
-            .control
-            .send_if_modified(|command| *command != DaemonCommand::Shutdown);
-        if sent { Ok(()) } else { Err(Failure::Offline) }
+        // Reserve before reading so concurrent reloads cannot commit out of order.
+        let permit = self.control.try_reserve().map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => Failure::Busy,
+            mpsc::error::TrySendError::Closed(_) => Failure::Offline,
+        })?;
+        let path = self.state.borrow().config_path.clone();
+        let parsed = tokio::task::spawn_blocking(move || config::read(&path))
+            .await
+            .map_err(|error| Failure::Device(error.to_string()))?;
+        self.config_error(parsed.is_err());
+        let profiles = parsed
+            .map_err(|error| Failure::Device(format!("configuration rejected: {error:#}")))?;
+        permit.send(Box::new(profiles));
+        Ok(())
     }
 
     async fn execute(
@@ -291,14 +315,14 @@ mod tests {
         }
     }
 
-    fn server() -> (Server, watch::Receiver<DaemonCommand>) {
-        let (tx, rx) = watch::channel(DaemonCommand::Reconnect);
+    fn server() -> (Server, mpsc::Receiver<Box<Profiles>>) {
+        let (tx, rx) = mpsc::channel(1);
         (Server::new(Path::new("/example/config.toml"), tx), rx)
     }
 
     #[tokio::test]
     async fn clients_share_state_but_cannot_retarget_a_stale_handle() -> anyhow::Result<()> {
-        let (server, mut control) = server();
+        let (server, _control) = server();
         let (socket, peer) = UnixStream::pair()?;
         let handler = tokio::spawn(server.clone().connection(peer));
         let client = Client::connect_on(socket).await?;
@@ -366,12 +390,54 @@ mod tests {
             device.execute(Operation::SetDpi(900)).await,
             Err(Error::Daemon(Failure::StaleSession))
         ));
-        client.reconnect().await?;
-        control.changed().await?;
+
         drop(device);
         drop(client);
         handler.await??;
         assert_eq!(server.state.borrow().sessions.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_reload_preserves_the_live_route_and_valid_reload_delivers_the_parsed_file()
+    -> anyhow::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let (tx, mut commands) = mpsc::channel(1);
+        let server = Server::new(file.path(), tx);
+        let (session, mut queue) = server.activate(example());
+        let (socket, peer) = UnixStream::pair()?;
+        let handler = tokio::spawn(server.clone().connection(peer));
+        let client = Client::connect_on(socket).await?;
+        let device = client.device(None).await?;
+        std::fs::write(file.path(), "[devices.1234]\ndpi=1200")?;
+        assert!(matches!(
+            client.reconnect().await,
+            Err(Error::Daemon(Failure::Device(_)))
+        ));
+        assert_eq!(client.status().await?.problem, Some(Problem::Config));
+        assert!(matches!(
+            commands.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        let serve = async {
+            let req = queue.recv().await.ok_or(Failure::Offline)?;
+            let _ = req.reply.send(Ok(Reply::Dpi(800)));
+            Ok::<_, Failure>(())
+        };
+        let (reply, served) = tokio::join!(device.execute(Operation::Dpi), serve);
+        served?;
+        assert!(matches!(reply?, Reply::Dpi(800)));
+        assert_eq!(device.info().session, session.id);
+
+        std::fs::write(file.path(), "[devices.0012ABCD]\ndpi=1200")?;
+        client.reconnect().await?;
+        std::fs::write(file.path(), "broken = [")?;
+        let profiles = commands.try_recv()?;
+        assert_eq!(profiles.resolve(Some(0x0012abcd)).0.dpi, Some(1200));
+        assert_eq!(client.status().await?.problem, None);
+        drop(device);
+        drop(client);
+        handler.await??;
         Ok(())
     }
 
