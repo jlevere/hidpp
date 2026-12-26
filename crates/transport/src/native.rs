@@ -1,11 +1,17 @@
+mod receiver;
+
 use std::time::Duration;
 
 use async_hid::{
     AsyncHidRead, AsyncHidWrite, Device, DeviceEvent, DeviceId, DeviceWriter, HidBackend, HidError,
 };
 use futures_lite::{Stream, StreamExt, future::block_on, stream};
-use hidpp::report::{LongReport, REPORT_ID_LONG};
-use tokio::sync::{Mutex, broadcast, mpsc};
+use hidpp::{
+    DeviceIndex,
+    receiver::Link,
+    report::{LongReport, REPORT_ID_LONG, REPORT_ID_SHORT},
+};
+use tokio::sync::{Mutex, broadcast, mpsc, watch};
 
 use crate::{DeviceInfo, TransportError};
 
@@ -145,10 +151,11 @@ impl NativeEnumerator {
     }
 }
 
-// The reader owns both senders. A read failure closes all subscriptions,
+// The reader owns the senders. A read failure closes all subscriptions,
 // even when the session is still holding its transport.
 pub struct NativeTransport {
     writer: Mutex<DeviceWriter>,
+    receiver: receiver::Receiver,
     product_id: u16,
     replies: broadcast::Receiver<LongReport>,
     notifications: broadcast::Receiver<LongReport>,
@@ -169,9 +176,11 @@ impl NativeTransport {
     ) -> Self {
         let (reply_tx, replies) = broadcast::channel(16);
         let (notification_tx, notifications) = broadcast::channel(64);
-        let reader = tokio::spawn(read_reports(reader, reply_tx, notification_tx));
+        let (router, receiver) = receiver::channel();
+        let reader = tokio::spawn(read_reports(reader, reply_tx, notification_tx, router));
         Self {
             writer: Mutex::new(writer),
+            receiver,
             product_id,
             replies,
             notifications,
@@ -181,6 +190,18 @@ impl NativeTransport {
 
     pub fn product_id(&self) -> u16 {
         self.product_id
+    }
+
+    pub fn slot_link(&self, slot: DeviceIndex) -> Option<watch::Receiver<Option<Link>>> {
+        self.receiver.link(slot)
+    }
+
+    pub async fn enable_link_events(&self) -> Result<(), TransportError> {
+        // Only issue HID++ 1.0 register commands to known Unifying/Bolt receivers.
+        if matches!(self.product_id, 0xc52b | 0xc532 | 0xc548) {
+            self.receiver.enable(&mut *self.writer.lock().await).await?;
+        }
+        Ok(())
     }
 
     pub async fn request(&self, report: &LongReport) -> Result<LongReport, TransportError> {
@@ -233,11 +254,20 @@ async fn read_reports(
     mut reader: impl AsyncHidRead,
     replies: broadcast::Sender<LongReport>,
     notifications: broadcast::Sender<LongReport>,
+    router: receiver::Router,
 ) {
     let mut buf = [0; 64];
     while let Ok(n) = reader.read_input_report(&mut buf).await {
         let report = match &buf[..n] {
             [] => break,
+            [REPORT_ID_SHORT, ..] if n >= 7 => {
+                router.route(&buf[1..7]);
+                continue;
+            }
+            payload if n == 6 => {
+                router.route(payload);
+                continue;
+            }
             [REPORT_ID_LONG, ..] if n >= 20 => LongReport::from_bytes(&buf[..20]),
             // Some backends strip the report ID.
             payload if n == 19 => {
@@ -309,14 +339,26 @@ mod tests {
         event.as_bytes_mut()[3] = 0x30;
         let input = Input(
             vec![
-                vec![0x10; 7],
+                vec![0x10, 1, 0x41, 4, 0x02, 0, 0],
+                vec![2, 0x41, 0x10, 0x42, 0, 0],
                 vec![0x12; 64],
                 reply.as_ref().to_vec(),
                 event.as_ref()[1..].to_vec(),
             ]
             .into_iter(),
         );
-        read_reports(input, reply_tx, notification_tx).await;
+        let (router, links) = receiver::channel();
+        let mut first = links
+            .link(DeviceIndex(1))
+            .ok_or(broadcast::error::RecvError::Closed)?;
+        read_reports(input, reply_tx, notification_tx, router).await;
+        assert_eq!(*first.borrow_and_update(), Some(Link::Online));
+        assert!(first.changed().await.is_err());
+        assert_eq!(
+            links.link(DeviceIndex(2)).and_then(|r| *r.borrow()),
+            Some(Link::Offline)
+        );
+        assert!(links.link(DeviceIndex(0xff)).is_none());
         assert_eq!(replies.recv().await?, reply);
         assert_eq!(notifications.recv().await?, event);
         assert_eq!(
