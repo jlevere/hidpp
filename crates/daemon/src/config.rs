@@ -65,6 +65,19 @@ pub struct Config {
 }
 
 impl Config {
+    pub(crate) fn for_controls(&self, controls: impl Iterator<Item = u16>) -> Self {
+        let mut config = Self::default();
+        for cid in controls {
+            if let Some(action) = self.buttons.get(&cid) {
+                config.buttons.insert(cid, action.clone());
+            }
+            if let Some(gesture) = self.gestures.get(&cid) {
+                config.gestures.insert(cid, gesture.clone());
+            }
+        }
+        config
+    }
+
     /// All CIDs that need to be diverted (buttons + gestures).
     pub fn all_diverted_cids(&self) -> impl Iterator<Item = u16> + '_ {
         self.buttons
@@ -258,6 +271,19 @@ mod tests {
         ] {
             assert!(parse(input).is_err(), "{input}");
         }
+    }
+
+    #[test]
+    fn mappings_follow_each_devices_advertised_controls() -> anyhow::Result<()> {
+        let config = parse(SAMPLE_CONFIG)?;
+        let mouse = config.for_controls([83, 195, 1000].into_iter());
+        let keyboard = config.for_controls([1000].into_iter());
+        assert!(mouse.buttons.contains_key(&83));
+        assert!(!mouse.buttons.contains_key(&86));
+        assert!(mouse.is_gesture_cid(195));
+        assert_eq!(keyboard.all_diverted_cids().count(), 0);
+        assert!(config.buttons.contains_key(&86));
+        Ok(())
     }
 
     #[test]

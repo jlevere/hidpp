@@ -1,7 +1,7 @@
-use std::time::Duration;
+use std::{cell::RefCell, time::Duration};
 
 use hidpp::report::LongReport;
-use hidpp::types::{ControlId, DeviceIndex};
+use hidpp::types::ControlId;
 use hidpp::{feature_id, features::unified_battery};
 use hidpp_device::{Device, DeviceError};
 use tokio::sync::broadcast;
@@ -43,23 +43,25 @@ enum DeadlineUpdate {
     Clear,
 }
 
-async fn setup(
-    cfg: &Config,
-    index_override: Option<DeviceIndex>,
-) -> Result<
-    (
-        Device,
-        broadcast::Receiver<LongReport>,
-        hidpp_ipc::DeviceInfo,
-    ),
-    DeviceError,
-> {
+async fn device_config(cfg: &Config, device: &Device) -> Config {
+    if !device.supports(feature_id::SPECIAL_KEYS_V4) || cfg.all_diverted_cids().next().is_none() {
+        return Config::default();
+    }
+    match device.special_keys_list().await {
+        Ok(controls) => cfg.for_controls(controls.iter().map(|control| control.cid.0)),
+        Err(error) => {
+            warn!(%error, "could not identify controls, skipping button mappings");
+            Config::default()
+        }
+    }
+}
+
+async fn setup(cfg: &Config, device: &Device) -> (Config, hidpp_ipc::DeviceInfo) {
     // Prevent system idle sleep during device setup (connect, discover, divert).
     #[cfg(target_os = "macos")]
     let _power_guard = crate::platform::PowerAssertion::prevent_idle_sleep("HID++ device setup");
 
-    let device = Device::open_first(index_override).await?;
-    let rx = device.subscribe();
+    let cfg = device_config(cfg, device).await;
     let name = device.name().to_string();
 
     // Read initial state for the tray.
@@ -75,33 +77,31 @@ async fn setup(
     };
 
     // Auto-divert configured buttons.
-    if device.supports(feature_id::SPECIAL_KEYS_V4) {
-        for cid in cfg.all_diverted_cids() {
-            let flags = if cfg.is_gesture_cid(cid) {
-                DIVERT_RAW_XY_FLAGS
-            } else {
-                DIVERT_FLAGS
-            };
-            match device
-                .special_key_set_reporting(ControlId(cid), flags, ControlId(0), 0)
-                .await
-            {
-                Ok(r) => {
-                    let mode = if cfg.is_gesture_cid(cid) {
-                        if r.is_diverted() && r.raw_xy_enabled() {
-                            "diverted+rawXY"
-                        } else {
-                            "divert+rawXY failed"
-                        }
-                    } else if r.is_diverted() {
-                        "diverted"
+    for cid in cfg.all_diverted_cids() {
+        let flags = if cfg.is_gesture_cid(cid) {
+            DIVERT_RAW_XY_FLAGS
+        } else {
+            DIVERT_FLAGS
+        };
+        match device
+            .special_key_set_reporting(ControlId(cid), flags, ControlId(0), 0)
+            .await
+        {
+            Ok(r) => {
+                let mode = if cfg.is_gesture_cid(cid) {
+                    if r.is_diverted() && r.raw_xy_enabled() {
+                        "diverted+rawXY"
                     } else {
-                        "divert failed"
-                    };
-                    info!("CID {cid} (0x{cid:04X}): {mode}");
-                }
-                Err(e) => warn!("failed to divert CID {cid}: {e}"),
+                        "divert+rawXY failed"
+                    }
+                } else if r.is_diverted() {
+                    "diverted"
+                } else {
+                    "divert failed"
+                };
+                info!("CID {cid} (0x{cid:04X}): {mode}");
             }
+            Err(e) => warn!("failed to divert CID {cid}: {e}"),
         }
     }
 
@@ -125,22 +125,23 @@ async fn setup(
         charging: battery.map(|b| b.charging == unified_battery::ChargingStatus::Charging),
         dpi,
     };
-    Ok((device, rx, info))
+    (cfg, info)
 }
 
 pub(crate) async fn run(
     cfg: &Config,
-    index_override: Option<DeviceIndex>,
-    input: &mut action::Input,
+    device: Device,
+    input: &RefCell<action::Input>,
     server: &crate::server::Server,
 ) -> Result<(), DeviceError> {
-    let (device, mut rx, info) = setup(cfg, index_override).await?;
+    let mut rx = device.subscribe();
+    let (cfg, info) = setup(cfg, &device).await;
     let (session, requests) = server.activate(info);
     let emit = |event| session.publish(event);
-    let commands = crate::operations::process(&device, cfg, &session, requests);
+    let commands = crate::operations::process(&device, &cfg, &session, requests);
     tokio::pin!(commands);
     // Check Accessibility permission early so the user sees the error immediately.
-    if !input.initialize() {
+    if !input.borrow_mut().initialize() {
         emit(DaemonEvent::PermissionDenied);
     }
 
@@ -160,7 +161,7 @@ pub(crate) async fn run(
                 match result {
                     Ok(report) if !report.is_from(device.device_index()) => continue,
                     Ok(report) => {
-                        match handle_notification(&device, &report, cfg, &mut gestures, input, &emit) {
+                        match handle_notification(&device, &report, &cfg, &mut gestures, &mut input.borrow_mut(), &emit) {
                             Some(DeadlineUpdate::Arm) => {
                                 xy_deadline = Some(tokio::time::Instant::now() + XY_VALIDATION_WINDOW);
                             }
