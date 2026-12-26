@@ -1,0 +1,21 @@
+[package]
+name = "hidpp-device"
+description = "HID++ 2.0 device session, feature discovery, and typed access"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hidpp = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+toml = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+hidpp-transport.workspace = true
+tracing.workspace = true
+tokio = { workspace = true }
+
+[lints]
+workspace = true

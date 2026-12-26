@@ -1,16 +1,23 @@
 import init, { WasmDevice } from "hidpp-web";
-import type { BatteryStatus, SmartShiftState, HostInfo, Feature, HidppNotification } from "./types";
+import type {
+  Firmware,
+  Control,
+  BatteryStatus,
+  SmartShiftState,
+  HostInfo,
+  Feature,
+  HidppNotification,
+} from "./types";
 import { log, logError } from "./log";
 
-let initialized = false;
+let initialization: Promise<unknown> | undefined;
 
-async function ensureInit(): Promise<void> {
-  if (!initialized) {
-    log("Loading WASM module...");
-    await init();
-    initialized = true;
-    log("WASM module loaded.");
-  }
+export async function ensureInit(): Promise<void> {
+  initialization ??= init().catch((error: unknown) => {
+    initialization = undefined;
+    throw error;
+  });
+  await initialization;
 }
 
 export function isSupported(): boolean {
@@ -45,6 +52,10 @@ export class Device {
 
   constructor(raw: WasmDevice) {
     this.#raw = raw;
+  }
+
+  async close(): Promise<void> {
+    await this.#raw.close();
   }
 
   get name(): string {
@@ -107,16 +118,16 @@ export class Device {
     return info;
   }
 
-  async getFirmware(): Promise<unknown[]> {
+  async getFirmware(): Promise<Firmware[]> {
     log("getFirmware...");
-    const fw = (await this.#raw.getFirmware()) as unknown[];
+    const fw = (await this.#raw.getFirmware()) as Firmware[];
     log(`getFirmware: ${fw.length} entities`);
     return fw;
   }
 
-  async getButtons(): Promise<unknown[]> {
+  async getButtons(): Promise<Control[]> {
     log("getButtons...");
-    const btns = (await this.#raw.getButtons()) as unknown[];
+    const btns = (await this.#raw.getButtons()) as Control[];
     log(`getButtons: ${btns.length} controls`);
     return btns;
   }

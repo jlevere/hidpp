@@ -1,0 +1,27 @@
+name: Build WebHID configurator
+description: Build the WASM package and Vite frontend for tests and Pages
+
+runs:
+  using: composite
+  steps:
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: wasm32-unknown-unknown
+    - uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: wasm
+    - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
+      with:
+        tool: wasm-pack@0.15.2
+    - name: Build WASM
+      shell: bash
+      run: wasm-pack build crates/wasm --target web --out-dir ../../web/pkg --locked
+    - uses: oven-sh/setup-bun@v2
+    - name: Install frontend dependencies
+      shell: bash
+      working-directory: web
+      run: bun install --frozen-lockfile
+    - name: Build frontend
+      shell: bash
+      working-directory: web
+      run: bun run build

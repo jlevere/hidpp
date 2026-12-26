@@ -12,8 +12,9 @@
     "fmt": "prettier --write src/",
     "fmt:check": "prettier --check src/",
     "check": "tsc --noEmit && eslint src/ && prettier --check src/",
-    "test": "bunx playwright test",
-    "test:ui": "bunx playwright test --ui"
+    "test": "playwright test webhid.spec.ts",
+    "test:hardware": "playwright test device.spec.ts screenshot.spec.ts --workers=1",
+    "test:ui": "playwright test webhid.spec.ts --ui"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

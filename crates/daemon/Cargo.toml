@@ -1,0 +1,41 @@
+[package]
+name = "hidpp-daemon"
+description = "HID++ 2.0 background daemon — catches diverted events and maps them to actions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "hidppd"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[features]
+default = ["desktop"]
+desktop = ["dep:tao", "dep:tray-icon", "dep:muda", "dep:clap", "dep:tracing-subscriber", "dep:tracing-oslog"]
+
+[dependencies]
+hidpp = { workspace = true }
+hidpp-transport = { workspace = true }
+hidpp-device = { workspace = true }
+clap = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["signal"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, optional = true }
+serde = { workspace = true }
+toml = { workspace = true }
+anyhow = { workspace = true }
+enigo = { workspace = true }
+tao = { workspace = true, optional = true }
+tray-icon = { workspace = true, optional = true }
+muda = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2-core-foundation = "0.3"
+objc2-io-kit = "0.3"
+tracing-oslog = { version = "0.3", optional = true }
+
+[lints]
+workspace = true

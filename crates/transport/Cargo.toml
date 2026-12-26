@@ -1,0 +1,24 @@
+[package]
+name = "hidpp-transport"
+description = "HID++ 2.0 async transport trait and platform backends"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["native"]
+native = ["dep:async-hid", "dep:futures-lite", "dep:tokio"]
+
+[dependencies]
+hidpp = { workspace = true }
+thiserror = { workspace = true }
+async-trait = { workspace = true }
+futures-core = { workspace = true }
+
+# Native
+futures-lite = { workspace = true, optional = true }
+async-hid = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+
+[lints]
+workspace = true

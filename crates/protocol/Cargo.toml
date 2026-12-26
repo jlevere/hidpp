@@ -1,0 +1,19 @@
+[package]
+name = "hidpp"
+description = "HID++ 2.0 protocol types, codec, and feature encode/decode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["std"]
+std = []
+serde = ["dep:serde", "bitflags/serde"]
+
+[dependencies]
+bitflags = { workspace = true }
+serde = { workspace = true, optional = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

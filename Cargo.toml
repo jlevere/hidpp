@@ -1,31 +1,43 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [
-    "crates/hidpp",
-    "crates/hidpp-transport",
-    "crates/hidpp-device",
-    "crates/hidpp-cli",
-    "crates/hidpp-web",
-    "crates/hidpp-daemon",
+    "crates/protocol",
+    "crates/transport",
+    "crates/device",
+    "crates/cli",
+    "crates/wasm",
+    "crates/daemon",
 ]
+
+default-members = ["crates/cli", "crates/daemon", "crates/device", "crates/protocol", "crates/transport"]
 
 [workspace.package]
 version = "0.5.2"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
-# Lints are configured per-crate in each crate's Cargo.toml.
-# Cargo doesn't support partial inheritance (override + workspace = true),
-# so each crate defines its own lint set with a shared baseline:
-#   - unsafe_code = deny
-#   - unwrap_used, expect_used, panic, todo, unreachable = deny (libs)
-#   - correctness = deny, suspicious/style/complexity/perf = warn
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unimplemented = "deny"
+todo = "deny"
+unreachable = "deny"
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+missing_errors_doc = "allow"
 
 [workspace.dependencies]
 # Internal
-hidpp = { path = "crates/hidpp" }
-hidpp-transport = { path = "crates/hidpp-transport" }
-hidpp-device = { path = "crates/hidpp-device" }
+hidpp = { path = "crates/protocol" }
+hidpp-transport = { path = "crates/transport" }
+hidpp-device = { path = "crates/device" }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
@@ -42,7 +54,8 @@ async-trait = "0.1"
 futures-core = "0.3"
 
 # HID
-hidapi = { version = "2", features = ["macos-shared-device"] }
+async-hid = "0.5.3"
+futures-lite = "2"
 
 # CLI
 clap = { version = "4", features = ["derive"] }
@@ -65,6 +78,4 @@ bitflags = "2"
 # WASM
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
-web-sys = "0.3"
 js-sys = "0.3"
-serde-wasm-bindgen = "0.6"

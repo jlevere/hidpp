@@ -8,14 +8,22 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   rust:
-    name: Rust ${{ matrix.check }}
-    runs-on: ubuntu-latest
+    name: ${{ matrix.os }} Rust ${{ matrix.check }}
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest]
         check: [test, clippy, fmt]
+        include:
+          - os: macos-latest
+            check: test
     steps:
       - uses: actions/checkout@v5
 
@@ -25,17 +33,19 @@ jobs:
           components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@v2
+        if: matrix.check != 'fmt'
 
       - name: Install system deps
+        if: runner.os == 'Linux' && matrix.check != 'fmt'
         run: sudo apt-get update && sudo apt-get install -y libudev-dev libxkbcommon-dev libglib2.0-dev libgtk-3-dev libxdo-dev
 
       - name: cargo test
         if: matrix.check == 'test'
-        run: cargo test --workspace --exclude hidpp-web
+        run: cargo test --workspace --locked --all-features
 
       - name: cargo clippy
         if: matrix.check == 'clippy'
-        run: cargo clippy --workspace --exclude hidpp-web -- -D warnings
+        run: cargo clippy --workspace --locked --all-features --all-targets -- -D warnings
 
       - name: cargo fmt
         if: matrix.check == 'fmt'
@@ -43,18 +53,16 @@ jobs:
 
   web:
     name: Web checks
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: web
     steps:
       - uses: actions/checkout@v5
-      - uses: DeterminateSystems/nix-installer-action@main
-      - uses: DeterminateSystems/magic-nix-cache-action@main
-      - uses: oven-sh/setup-bun@v2
-
-      - name: Build WASM
-        run: nix develop --command bash -c "wasm-pack build crates/hidpp-web --target web --out-dir ../../web/pkg"
-
+      - uses: ./.github/actions/build-web
       - name: Check frontend
-        working-directory: web
-        run: |
-          bun install --frozen-lockfile
-          bun run check
+        run: bun run check
+      - name: Install Chromium
+        run: bunx playwright install --with-deps --only-shell chromium
+      - name: Run simulated WebHID tests
+        run: bun run test
