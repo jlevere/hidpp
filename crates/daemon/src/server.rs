@@ -65,7 +65,6 @@ impl Server {
         self.state.send_if_modified(|s| {
             let status = &mut s.status;
             match event {
-                DaemonEvent::Connected { .. } => return false,
                 DaemonEvent::BatteryUpdate {
                     percentage,
                     charging,

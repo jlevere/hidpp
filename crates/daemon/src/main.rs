@@ -1,14 +1,10 @@
-mod desktop;
-
-// Embed Info.plist into the Mach-O binary so macOS TCC (Input Monitoring,
-// Accessibility) can identify the app by bundle ID across binary updates,
-// avoiding duplicate permission entries in System Settings.
+// Preserve the service identity independently of the menu bar client.
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 #[unsafe(link_section = "__TEXT,__info_plist")]
 #[used]
-static INFO_PLIST: [u8; include_bytes!("../../../bundle/Info.plist").len()] =
-    *include_bytes!("../../../bundle/Info.plist");
+static INFO_PLIST: [u8; include_bytes!("../../../bundle/Daemon.plist").len()] =
+    *include_bytes!("../../../bundle/Daemon.plist");
 
 use std::path::PathBuf;
 
@@ -27,6 +23,9 @@ struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
 
+    #[arg(long, hide = true)]
+    notify_ready: bool,
+
     /// Config file path.
     #[arg(short, long, global = true)]
     config: Option<PathBuf>,
@@ -42,10 +41,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run the app (default).
+    /// Run the per-user device service without a GUI (default).
+    #[command(alias = "serve")]
     Run,
-    /// Run the device service without a menu bar.
-    Serve,
     /// Headless mode — log notifications, no UI, no actions.
     Listen,
     /// Print sample config.
@@ -72,23 +70,41 @@ fn main() -> anyhow::Result<()> {
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(run_listen_only(cli.device_index))
         }
-        Command::Serve => {
+        Command::Run => {
             let path = cli.config.unwrap_or_else(config::default_config_path);
             config::create_default(&path)?;
-            let (tx, rx) = tokio::sync::watch::channel(hidpp_daemon::DaemonCommand::Reconnect);
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
             runtime.block_on(async {
                 tokio::select! {
-                    result = hidpp_daemon::run(&path,cli.device_index,tx,rx, |_| {}) => result?,
-                    result = desktop::shutdown_signal() => result?,
+                    result = hidpp_daemon::run(&path,cli.device_index, || {
+                        if cli.notify_ready {
+                            use std::io::Write;
+                            std::io::stdout().write_all(b"ready\n")?;
+                        }
+                        Ok(())
+                    }) => result?,
+                    result = shutdown_signal() => result?,
                 }
                 Ok(())
             })
         }
-        Command::Run => desktop::run(cli.config, cli.device_index),
     }
+}
+
+async fn shutdown_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            _ = terminate.recv() => Ok(()),
+            result = tokio::signal::ctrl_c() => result,
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
 }
 
 /// Set up tracing with dual output: stderr + platform log.
@@ -100,6 +116,7 @@ fn init_logging(log_level: &str) {
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(log_level));
 
     let stderr_layer = tracing_subscriber::fmt::layer()
+        .with_writer(std::io::stderr)
         .with_target(false)
         .with_level(true);
 

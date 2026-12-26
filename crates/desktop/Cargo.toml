@@ -1,0 +1,25 @@
+[package]
+name = "hidpp-desktop"
+description = "HID++ menu bar client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "hidpp-tray"
+path = "src/main.rs"
+
+[dependencies]
+hidpp-client.workspace = true
+tokio = { workspace = true, features = ["process", "io-util"] }
+futures.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+tao.workspace = true
+tray-icon.workspace = true
+muda.workspace = true
+clap.workspace = true
+
+[lints]
+workspace = true

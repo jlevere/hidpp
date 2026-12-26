@@ -7,6 +7,19 @@ use tracing::{info, warn};
 use crate::session::format_hex;
 
 pub async fn run_listen_only(index_override: Option<DeviceIndex>) -> anyhow::Result<()> {
+    // Diagnostic mode must never open a second session beside the service.
+    let mut guard = hidpp_ipc::transport::Listener::bind()?;
+    let logging = listen(index_override);
+    tokio::pin!(logging);
+    loop {
+        tokio::select! {
+            result = &mut logging => return result,
+            result = guard.accept() => drop(result?),
+        }
+    }
+}
+
+async fn listen(index_override: Option<DeviceIndex>) -> anyhow::Result<()> {
     info!("listen-only mode");
     let (tx, mut arrivals) = tokio::sync::mpsc::channel(1);
     watch_arrivals(tx)?;
