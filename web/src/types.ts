@@ -29,3 +29,19 @@ export interface HidppNotification {
   functionId: number;
   params: Uint8Array;
 }
+
+export interface Firmware {
+  name: string;
+  type: string;
+  versionMajor: number;
+  versionMinor: number;
+  build: number;
+}
+
+export interface Control {
+  cid: number;
+  divertable: boolean;
+  flags: number;
+  position: number;
+  tid: number;
+}

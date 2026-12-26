@@ -18,6 +18,7 @@ function timestamp(): string {
 }
 
 export function log(msg: string): void {
+  if (!DEBUG) return;
   const line = `[${timestamp()}] ${msg}`;
   const panel = ensurePanel();
   if (panel) {

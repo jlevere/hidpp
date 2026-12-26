@@ -1,26 +1,12 @@
-import { connect, isSupported, type Device } from "./device";
+import { buttonPanel, type Button } from "./buttons";
+import { connect, ensureInit, isSupported, type Device } from "./device";
 import { el } from "./dom";
 import { log, logError } from "./log";
-import init, { WasmDevice } from "hidpp-web";
+import type { Firmware } from "./types";
+import { WasmDevice } from "hidpp-web";
 
 log("HID++ Configurator starting...");
 const app = document.getElementById("app") as HTMLDivElement;
-
-const BUTTON_NAMES: Record<number, string> = {
-  50: "Left Click",
-  51: "Right Click",
-  80: "Left Click",
-  81: "Right Click",
-  82: "Middle Click",
-  83: "Back",
-  86: "Forward",
-  195: "Gesture",
-  196: "Mode Shift",
-  215: "Thumbwheel Click",
-  199: "Dictation",
-  200: "Emoji",
-  110: "Screen Capture",
-};
 
 const HOTSPOTS = [
   { cid: 82, name: "Middle Click", x: 71, y: 15 },
@@ -43,27 +29,29 @@ function showConnect(): void {
     root.append(
       el("p", { style: "color: var(--error)" }, "WebHID not available. Use Chrome or Edge."),
     );
-    app.replaceChildren(root);
-    return;
+  } else {
+    const status = el("div", { class: "status" });
+    const btn = el("button", { class: "primary" }, "Connect");
+    btn.addEventListener("click", () => {
+      btn.setAttribute("disabled", "");
+      status.textContent = "connecting...";
+      void (async (): Promise<void> => {
+        try {
+          const device = await connect();
+          if (!root.isConnected) {
+            await device.close();
+            return;
+          }
+          showDevice(device);
+        } catch (e) {
+          status.textContent = String(e);
+          btn.removeAttribute("disabled");
+        }
+      })();
+    });
+
+    root.append(btn, status);
   }
-
-  const status = el("div", { class: "status" });
-  const btn = el("button", { class: "primary" }, "Connect");
-  btn.addEventListener("click", () => {
-    btn.setAttribute("disabled", "");
-    status.textContent = "connecting...";
-    void (async (): Promise<void> => {
-      try {
-        const device = await connect();
-        showDevice(device);
-      } catch (e) {
-        status.textContent = String(e);
-        btn.removeAttribute("disabled");
-      }
-    })();
-  });
-
-  root.append(btn, status);
 
   // Demo catalog is a useful "see what's supported before installing"
   // affordance but distracts from the primary Connect path on the
@@ -82,7 +70,7 @@ function showConnect(): void {
 // ── Demo picker ──
 
 async function showDemoPicker(): Promise<void> {
-  await init();
+  await ensureInit();
   const json = WasmDevice.getDeviceCatalog();
   const catalog = (JSON.parse(json) as { devices: Record<string, unknown>[] }).devices;
 
@@ -165,11 +153,12 @@ function showDemoDevice(profile: Record<string, unknown>): void {
         ? "Ratchet"
         : null,
     smartShiftAutoDisengage: 10,
+    torque: 0,
     hiresWheel: null,
     thumbwheel: null,
     buttons: (
       (caps?.specialKeys as { programmable?: number[] } | undefined)?.programmable ?? []
-    ).map((cid) => ({ cid, divertable: true, diverted: false })),
+    ).map((cid) => ({ cid, divertable: true })),
     hosts: (caps?.flow as { hostCount?: number } | undefined)?.hostCount ?? 0,
     hostCurrent: 0,
     hostSlots: [],
@@ -189,13 +178,14 @@ function showDevice(device: Device): void {
   void (async (): Promise<void> => {
     const data: PageData = {
       name: device.name,
-      thumbnail: "mx_master_3s.png", // TODO: look up from profile by PID
+      thumbnail: "",
       demo: false,
       battery: null,
       dpi: null,
       dpiRange: null,
       smartShift: null,
       smartShiftAutoDisengage: 0,
+      torque: 0,
       hiresWheel: null,
       thumbwheel: null,
       buttons: [],
@@ -203,7 +193,7 @@ function showDevice(device: Device): void {
       hostCurrent: 0,
       hostSlots: [],
       firmware: [],
-      features: device.getFeatures() as { id: string; name: string }[],
+      features: device.getFeatures(),
       friendlyName: null,
       device,
     };
@@ -219,6 +209,7 @@ function showDevice(device: Device): void {
       device.getSmartShift().then((s) => {
         data.smartShift = s.mode;
         data.smartShiftAutoDisengage = s.autoDisengage;
+        data.torque = s.torque;
       }),
       device
         .getHiResWheel()
@@ -237,11 +228,7 @@ function showDevice(device: Device): void {
           /* optional */
         }),
       device.getButtons().then((btns) => {
-        data.buttons = (btns as { cid: number; divertable: boolean }[]).map((b) => ({
-          cid: b.cid,
-          divertable: b.divertable,
-          diverted: false,
-        }));
+        data.buttons = btns;
       }),
       device.getHostInfo().then(async (h) => {
         data.hosts = h.numHosts;
@@ -262,15 +249,6 @@ function showDevice(device: Device): void {
           }
           try {
             name = await device.getHostName(i);
-            // If current slot has no name, set it to our identifier.
-            if (name === "" && i === h.currentHost) {
-              try {
-                await device.setHostName(i, "HID++ Web");
-                name = await device.getHostName(i);
-              } catch {
-                /* setHostName might not be supported */
-              }
-            }
           } catch {
             /* */
           }
@@ -278,7 +256,7 @@ function showDevice(device: Device): void {
         }
       }),
       device.getFirmware().then((fw) => {
-        data.firmware = fw as typeof data.firmware;
+        data.firmware = fw;
       }),
       device
         .getFriendlyName()
@@ -297,38 +275,7 @@ function showDevice(device: Device): void {
     }
 
     renderDevicePage(data);
-
-    // Lazy-load button divert status after page is visible.
-    if (data.buttons.length > 0) {
-      void loadButtonReporting(device, data);
-    }
   })();
-}
-
-async function loadButtonReporting(device: Device, data: PageData): Promise<void> {
-  for (const btn of data.buttons) {
-    if (!btn.divertable) continue;
-    try {
-      const r = await device.getButtonReporting(btn.cid);
-      btn.diverted = r.diverted;
-      // Update the remap dropdown value if button is remapped.
-      const parent = document.querySelector(
-        `.button-item .cid[data-cid="${String(btn.cid)}"]`,
-      )?.parentElement;
-      if (parent) {
-        const select = parent.querySelector("select");
-        if (select) {
-          if (r.diverted) {
-            select.value = "divert";
-          } else if (r.remappedCid !== 0 && r.remappedCid !== btn.cid) {
-            select.value = `remap:${String(r.remappedCid)}`;
-          }
-        }
-      }
-    } catch {
-      /* */
-    }
-  }
 }
 
 interface PageData {
@@ -340,35 +287,20 @@ interface PageData {
   dpiRange: { min: number; max: number; step: number } | null;
   smartShift: string | null;
   smartShiftAutoDisengage: number;
+  torque: number;
   hiresWheel: { highResolution: boolean; inverted: boolean } | null;
   thumbwheel: { mode: string; inverted: boolean } | null;
-  buttons: { cid: number; divertable: boolean; diverted: boolean }[];
+  buttons: Button[];
   hosts: number;
   hostCurrent: number;
   hostSlots: { osType: string; major: number; minor: number; name: string }[];
-  firmware: {
-    name: string;
-    type: string;
-    versionMajor: number;
-    versionMinor: number;
-    build: number;
-  }[];
+  firmware: Firmware[];
   features: { id: string; name: string }[];
   friendlyName: string | null;
   device: Device | null;
 }
 
-let currentData: PageData | null = null;
-let dpiDisplay: HTMLElement | null = null;
-let dpiSlider: HTMLInputElement | null = null;
-let dpiInput: HTMLInputElement | null = null;
-let presetBtns: HTMLButtonElement[] = [];
-let smartShiftLabel: HTMLElement | null = null;
-let ratchetBtn: HTMLButtonElement | null = null;
-let freeBtn: HTMLButtonElement | null = null;
-
 function renderDevicePage(data: PageData): void {
-  currentData = data;
   const root = el("div", {});
 
   // Header.
@@ -392,7 +324,17 @@ function renderDevicePage(data: PageData): void {
   }
   const backBtn = el("button", { class: "btn-sm" }, "← back");
   backBtn.addEventListener("click", () => {
-    showConnect();
+    if (!data.device) {
+      showConnect();
+      return;
+    }
+    backBtn.disabled = true;
+    void data.device
+      .close()
+      .catch((e: unknown) => {
+        logError(String(e));
+      })
+      .finally(showConnect);
   });
   const header = el("div", { class: "header" }, backBtn, el("h1", {}, data.name), meta);
   root.append(header);
@@ -401,9 +343,9 @@ function renderDevicePage(data: PageData): void {
   // Use side.png from device assets if available, otherwise thumbnail, otherwise skip.
   const isMxMaster3s = data.name.includes("MX Master 3S");
   const imgSrc = isMxMaster3s
-    ? "/hidpp/devices/assets/mx-master-3s/side.png"
+    ? new URL("../devices/assets/mx-master-3s/side.png", import.meta.url).href
     : data.thumbnail !== ""
-      ? `/hidpp/devices/thumbnails/${data.thumbnail}`
+      ? new URL(`../devices/thumbnails/${data.thumbnail}`, import.meta.url).href
       : "";
 
   if (imgSrc !== "") {
@@ -456,89 +398,50 @@ function renderDevicePage(data: PageData): void {
     root.append(imgSection);
   }
 
-  // DPI section.
-  if (data.dpi !== null || data.dpiRange !== null) {
-    const section = el("div", { class: "section" });
-    section.append(el("div", { class: "section-label" }, "DPI"));
-
-    dpiDisplay = el("div", { class: "dpi-value" }, data.dpi !== null ? String(data.dpi) : "—");
-    section.append(dpiDisplay);
-
-    const range = data.dpiRange ?? { min: 200, max: 8000, step: 50 };
-    dpiSlider = el("input", {
-      type: "range",
-      min: String(range.min),
-      max: String(range.max),
-      step: String(range.step),
-      value: String(data.dpi ?? 1000),
-    });
-    dpiInput = el("input", {
-      type: "number",
-      min: String(range.min),
-      max: String(range.max),
-      step: String(range.step),
-      value: String(data.dpi ?? 1000),
-    });
-
-    dpiSlider.addEventListener("input", () => {
-      if (dpiInput) dpiInput.value = dpiSlider!.value;
-    });
-    dpiSlider.addEventListener("change", () => {
-      void applyDpi();
-    });
-    dpiInput.addEventListener("input", () => {
-      if (dpiSlider) dpiSlider.value = dpiInput!.value;
-    });
-    dpiInput.addEventListener("change", () => {
-      void applyDpi();
-    });
-
-    section.append(el("div", { class: "dpi-controls" }, dpiSlider, dpiInput));
-
-    const presetsDiv = el("div", { class: "dpi-presets" });
-    presetBtns = [];
-    for (const p of DPI_PRESETS) {
-      const btn = el("button", {}, String(p));
-      btn.addEventListener("click", () => {
-        void applyDpi(p);
-      });
-      presetBtns.push(btn);
-      presetsDiv.append(btn);
-    }
-    section.append(presetsDiv);
-    root.append(section);
-  }
+  if (data.dpi !== null || data.dpiRange !== null) root.append(dpiControls(data));
 
   // Scroll section.
-  if (data.smartShift !== null) {
+  if (data.smartShift !== null || data.hiresWheel || data.thumbwheel) {
     const section = el("div", { class: "section" });
     section.append(el("div", { class: "section-label" }, "Scroll"));
 
-    smartShiftLabel = el("span", { class: "row-value" }, data.smartShift);
-    ratchetBtn = el("button", {}, "ratchet");
-    freeBtn = el("button", {}, "free");
-    if (data.smartShift === "Ratchet") ratchetBtn.classList.add("active");
-    else freeBtn.classList.add("active");
-
-    if (data.demo) {
-      ratchetBtn.setAttribute("disabled", "");
-      freeBtn.setAttribute("disabled", "");
+    if (data.smartShift !== null) {
+      const ratchet = el("button", {}, "ratchet");
+      const free = el("button", {}, "free");
+      const device = data.device;
+      function display(mode: string): void {
+        ratchet.classList.toggle("active", mode === "Ratchet");
+        free.classList.toggle("active", mode === "FreeScroll");
+      }
+      display(data.smartShift);
+      async function setMode(mode: string): Promise<void> {
+        if (!device) return;
+        ratchet.disabled = free.disabled = true;
+        try {
+          const state = await device.setSmartShift(mode, data.smartShiftAutoDisengage, data.torque);
+          display(state.mode);
+        } catch (e) {
+          logError(String(e));
+        } finally {
+          ratchet.disabled = free.disabled = false;
+        }
+      }
+      ratchet.disabled = free.disabled = !device;
+      ratchet.addEventListener("click", () => {
+        void setMode("ratchet");
+      });
+      free.addEventListener("click", () => {
+        void setMode("freespin");
+      });
+      section.append(
+        el(
+          "div",
+          { class: "row" },
+          el("span", { class: "row-label" }, "Mode"),
+          el("div", { class: "toggle" }, ratchet, free),
+        ),
+      );
     }
-    ratchetBtn.addEventListener("click", () => {
-      void setSmartShift("ratchet");
-    });
-    freeBtn.addEventListener("click", () => {
-      void setSmartShift("freespin");
-    });
-
-    section.append(
-      el(
-        "div",
-        { class: "row" },
-        el("span", { class: "row-label" }, "Mode"),
-        el("div", { class: "toggle" }, ratchetBtn, freeBtn),
-      ),
-    );
 
     // HiResWheel.
     if (data.hiresWheel) {
@@ -585,29 +488,23 @@ function renderDevicePage(data: PageData): void {
         twDivertBtn.setAttribute("disabled", "");
       } else {
         const device = data.device;
+        async function setThumbwheel(divert: boolean): Promise<void> {
+          twNativeBtn.disabled = twDivertBtn.disabled = true;
+          try {
+            const result = await device.setThumbwheel(divert, tw.inverted);
+            twNativeBtn.classList.toggle("active", result.mode === "Native");
+            twDivertBtn.classList.toggle("active", result.mode !== "Native");
+          } catch (e) {
+            logError(String(e));
+          } finally {
+            twNativeBtn.disabled = twDivertBtn.disabled = false;
+          }
+        }
         twNativeBtn.addEventListener("click", () => {
-          void (async (): Promise<void> => {
-            try {
-              const r = await device.setThumbwheel(false, tw.inverted);
-              tw.mode = r.mode;
-              twNativeBtn.classList.toggle("active", r.mode === "Native");
-              twDivertBtn.classList.toggle("active", r.mode !== "Native");
-            } catch (e) {
-              logError(`Thumbwheel: ${String(e)}`);
-            }
-          })();
+          void setThumbwheel(false);
         });
         twDivertBtn.addEventListener("click", () => {
-          void (async (): Promise<void> => {
-            try {
-              const r = await device.setThumbwheel(true, tw.inverted);
-              tw.mode = r.mode;
-              twNativeBtn.classList.toggle("active", r.mode === "Native");
-              twDivertBtn.classList.toggle("active", r.mode !== "Native");
-            } catch (e) {
-              logError(`Thumbwheel: ${String(e)}`);
-            }
-          })();
+          void setThumbwheel(true);
         });
       }
 
@@ -624,96 +521,8 @@ function renderDevicePage(data: PageData): void {
     root.append(section);
   }
 
-  // Buttons section.
-  if (data.buttons.length > 0) {
-    const section = el("div", { class: "section" });
-    section.append(el("div", { class: "section-label" }, "Buttons"));
-
-    // Build remap target options from the device's own buttons.
-    const remapTargets = data.buttons
-      .filter((b) => b.divertable)
-      .map((b) => ({ cid: b.cid, name: BUTTON_NAMES[b.cid] ?? `CID ${String(b.cid)}` }));
-
-    for (const btn of data.buttons) {
-      const name = BUTTON_NAMES[btn.cid] ?? `Control ${String(btn.cid)}`;
-      const item = el(
-        "div",
-        { class: "button-item" },
-        el(
-          "span",
-          { class: "cid", "data-cid": String(btn.cid) },
-          `0x${btn.cid.toString(16).padStart(4, "0")}`,
-        ),
-        el("span", { class: "name" }, name),
-      );
-
-      if (btn.divertable && !data.demo && data.device) {
-        const device = data.device;
-        const cid = btn.cid;
-
-        // Remap dropdown — shows other buttons this can be remapped to.
-        const select = document.createElement("select");
-        select.className = "remap-select";
-        const defaultOpt = document.createElement("option");
-        defaultOpt.value = String(cid);
-        defaultOpt.textContent = `${name} (default)`;
-        select.append(defaultOpt);
-
-        // Separator + remap targets.
-        const sep = document.createElement("option");
-        sep.disabled = true;
-        sep.textContent = "── remap to ──";
-        select.append(sep);
-
-        for (const target of remapTargets) {
-          if (target.cid === cid) continue;
-          const opt = document.createElement("option");
-          opt.value = `remap:${String(target.cid)}`;
-          opt.textContent = target.name;
-          select.append(opt);
-        }
-
-        // Divert option.
-        const sep2 = document.createElement("option");
-        sep2.disabled = true;
-        sep2.textContent = "──────────";
-        select.append(sep2);
-        const divertOpt = document.createElement("option");
-        divertOpt.value = "divert";
-        divertOpt.textContent = "→ divert to software";
-        select.append(divertOpt);
-
-        // Set current value (loaded lazily).
-        select.value = String(cid);
-
-        select.addEventListener("change", () => {
-          const val = select.value;
-          void (async (): Promise<void> => {
-            try {
-              if (val === "divert") {
-                await device.setButtonReporting(cid, 0x01, 0);
-                log(`Button ${String(cid)} → diverted`);
-              } else if (val.startsWith("remap:")) {
-                const targetCid = parseInt(val.split(":")[1] ?? "0", 10);
-                const result = await device.setButtonReporting(cid, 0x00, targetCid);
-                log(`Button ${String(cid)} → remapped to ${String(result.remappedCid)}`);
-              } else {
-                // Default — reset to self.
-                await device.setButtonReporting(cid, 0x00, cid);
-                log(`Button ${String(cid)} → default`);
-              }
-            } catch (e) {
-              logError(`Button ${String(cid)}: ${String(e)}`);
-            }
-          })();
-        });
-
-        item.append(select);
-      }
-      section.append(item);
-    }
-    root.append(section);
-  }
+  const buttons = buttonPanel(data.buttons, data.device);
+  if (data.buttons.length > 0) root.append(buttons.section);
 
   // Host section.
   if (data.hosts > 0) {
@@ -853,9 +662,17 @@ function renderDevicePage(data: PageData): void {
     exportBtn.addEventListener("click", () => {
       void (async (): Promise<void> => {
         if (!data.device) return;
-        const toml = await data.device.exportConfig();
-        await navigator.clipboard.writeText(toml);
-        exportBtn.textContent = "copied";
+        exportBtn.disabled = true;
+        try {
+          const toml = await data.device.exportConfig();
+          await navigator.clipboard.writeText(toml);
+          exportBtn.textContent = "copied";
+        } catch (e) {
+          logError(String(e));
+          exportBtn.textContent = "export failed";
+        } finally {
+          exportBtn.disabled = false;
+        }
         setTimeout(() => {
           exportBtn.textContent = "export config";
         }, 2000);
@@ -866,43 +683,64 @@ function renderDevicePage(data: PageData): void {
   }
 
   app.replaceChildren(root);
-  updateDpiDisplay(data.dpi ?? 1000);
+  void buttons.load();
 }
 
-function updateDpiDisplay(dpi: number): void {
-  if (dpiDisplay) dpiDisplay.textContent = String(dpi);
-  if (dpiSlider) dpiSlider.value = String(dpi);
-  if (dpiInput) dpiInput.value = String(dpi);
-  for (const btn of presetBtns) {
-    btn.classList.toggle("active", btn.textContent === String(dpi));
+function dpiControls(data: PageData): HTMLElement {
+  const section = el("div", { class: "section" });
+  const display = el("div", { class: "dpi-value" });
+  const range = data.dpiRange ?? { min: 200, max: 8000, step: 50 };
+  const attrs = { min: String(range.min), max: String(range.max), step: String(range.step) };
+  const slider = el("input", { ...attrs, type: "range" });
+  const input = el("input", { ...attrs, type: "number" });
+  const presets = DPI_PRESETS.filter((dpi) => dpi >= range.min && dpi <= range.max).map((dpi) => {
+    const button = el("button", {}, String(dpi));
+    button.addEventListener("click", () => {
+      void apply(dpi);
+    });
+    return button;
+  });
+  const controls = [slider, input, ...presets];
+  function show(dpi: number): void {
+    display.textContent = slider.value = input.value = String(dpi);
+    for (const button of presets)
+      button.classList.toggle("active", button.textContent === String(dpi));
   }
-}
-
-async function applyDpi(preset?: number): Promise<void> {
-  if (!currentData?.device) return;
-  const dpi = preset ?? parseInt(dpiInput?.value ?? "1000", 10);
-  if (isNaN(dpi)) return;
-  try {
-    const applied = await currentData.device.setDpi(dpi);
-    updateDpiDisplay(applied);
-    log(`DPI → ${String(applied)}`);
-  } catch (e) {
-    logError(`DPI: ${String(e)}`);
+  let applied = data.dpi ?? range.min;
+  async function apply(dpi: number): Promise<void> {
+    if (!data.device || !Number.isInteger(dpi) || dpi < range.min || dpi > range.max) {
+      show(applied);
+      return;
+    }
+    for (const control of controls) control.disabled = true;
+    try {
+      applied = await data.device.setDpi(dpi);
+    } catch (e) {
+      logError(String(e));
+    } finally {
+      for (const control of controls) control.disabled = false;
+      show(applied);
+    }
   }
-}
-
-async function setSmartShift(mode: string): Promise<void> {
-  if (!currentData?.device) return;
-  try {
-    const ad = currentData.smartShiftAutoDisengage;
-    const result = await currentData.device.setSmartShift(mode, ad, 0);
-    if (smartShiftLabel) smartShiftLabel.textContent = result.mode;
-    ratchetBtn?.classList.toggle("active", result.mode === "Ratchet");
-    freeBtn?.classList.toggle("active", result.mode === "FreeScroll");
-    log(`SmartShift → ${result.mode}`);
-  } catch (e) {
-    logError(`SmartShift: ${String(e)}`);
-  }
+  slider.addEventListener("input", () => {
+    input.value = slider.value;
+  });
+  input.addEventListener("input", () => {
+    slider.value = input.value;
+  });
+  for (const field of [slider, input])
+    field.addEventListener("change", () => {
+      void apply(field.valueAsNumber);
+    });
+  if (!data.device) for (const control of controls) control.disabled = true;
+  show(applied);
+  section.append(
+    el("div", { class: "section-label" }, "DPI"),
+    display,
+    el("div", { class: "dpi-controls" }, slider, input),
+    el("div", { class: "dpi-presets" }, ...presets),
+  );
+  return section;
 }
 
 // Start.

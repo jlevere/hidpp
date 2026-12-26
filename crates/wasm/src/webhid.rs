@@ -26,6 +26,7 @@ extern "C" {
 
     /// A WebHID device handle.
     #[wasm_bindgen(js_name = HIDDevice)]
+    #[derive(Clone)]
     pub type HidDevice;
 
     /// Whether the device connection is open.
@@ -66,6 +67,13 @@ extern "C" {
     /// Register an event listener for input reports.
     #[wasm_bindgen(method, js_name = addEventListener)]
     pub fn add_event_listener(
+        this: &HidDevice,
+        event: &str,
+        callback: &Closure<dyn FnMut(JsValue)>,
+    );
+
+    #[wasm_bindgen(method, js_name = removeEventListener)]
+    pub fn remove_event_listener(
         this: &HidDevice,
         event: &str,
         callback: &Closure<dyn FnMut(JsValue)>,

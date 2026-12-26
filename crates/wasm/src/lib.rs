@@ -1,4 +1,6 @@
+mod transport;
 mod webhid;
+use transport::Pending;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -7,33 +9,22 @@ use std::rc::Rc;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
-/// Log to browser console.
-fn wlog(msg: &str) {
-    web_sys::console::log_1(&JsValue::from_str(msg));
-}
-
 use hidpp::features::{
     adjustable_dpi, change_host, device_name, feature_set, root, smart_shift, unified_battery,
 };
-use hidpp::report::{LongReport, REPORT_ID_LONG};
-use hidpp::types::{DeviceIndex, FeatureId, FeatureIndex, FunctionId, SoftwareId};
+use hidpp::report::REPORT_ID_LONG;
+use hidpp::types::{DeviceIndex, FeatureId, FeatureIndex, SoftwareId};
 
 const LOGITECH_VID: u16 = 0x046D;
 const HIDPP_USAGE_PAGE: u16 = 0xFF43;
 const HIDPP_USAGE: u16 = 0x0202;
 
-/// Shared state for the response callback.
-struct Pending {
-    feature_index: FeatureIndex,
-    function_id: FunctionId,
-    sw_id: SoftwareId,
-    resolve: js_sys::Function,
-}
-
 /// Internal device state.
 struct Inner {
     device: webhid::HidDevice,
     pending: Vec<Pending>,
+    protocol: (u8, u8),
+    closed: bool,
     sw_id: SoftwareId,
     device_index: DeviceIndex,
     features: BTreeMap<FeatureId, FeatureIndex>,
@@ -53,7 +44,7 @@ fn reverse_feature_lookup(
 #[wasm_bindgen]
 pub struct WasmDevice {
     inner: Rc<RefCell<Inner>>,
-    _input_callback: Closure<dyn FnMut(JsValue)>,
+    input_callback: Closure<dyn FnMut(JsValue)>,
 }
 
 #[wasm_bindgen]
@@ -69,7 +60,7 @@ impl WasmDevice {
     /// Parsed on the JS side for flexibility.
     #[wasm_bindgen(js_name = getDeviceCatalog)]
     pub fn get_device_catalog() -> String {
-        include_str!("../../device/data/devices_full.json").to_string()
+        hidpp_device::profile::DB_JSON.to_string()
     }
 
     /// Connect to an already-granted device (no picker dialog).
@@ -96,15 +87,6 @@ impl WasmDevice {
         let Some(hid_device) = target else {
             return Ok(None);
         };
-
-        wlog(&format!(
-            "WASM: found granted device: {}",
-            hid_device.product_name()
-        ));
-
-        if !hid_device.opened() {
-            JsFuture::from(hid_device.open()).await?;
-        }
 
         let device = Self::setup_device(hid_device).await?;
         Ok(Some(device))
@@ -143,15 +125,8 @@ impl WasmDevice {
 
     /// Internal: set up a device (open, register callback, discover features).
     async fn setup_device(hid_device: webhid::HidDevice) -> Result<WasmDevice, JsValue> {
-        wlog(&format!(
-            "WASM: device: {} (opened={})",
-            hid_device.product_name(),
-            hid_device.opened()
-        ));
         if !hid_device.opened() {
-            wlog("WASM: opening device...");
             JsFuture::from(hid_device.open()).await?;
-            wlog("WASM: device opened.");
         }
 
         let sw_id = SoftwareId::DEFAULT;
@@ -160,6 +135,8 @@ impl WasmDevice {
         let inner = Rc::new(RefCell::new(Inner {
             device: hid_device,
             pending: Vec::new(),
+            protocol: (0, 0),
+            closed: false,
             sw_id,
             device_index,
             features: BTreeMap::new(),
@@ -167,159 +144,24 @@ impl WasmDevice {
             notification_callback: None,
         }));
 
-        // Set up input report callback.
-        wlog("WASM: registering inputreport callback...");
-        let inner_cb = Rc::clone(&inner);
-        let input_callback = Closure::new(move |event: JsValue| {
-            // Log that callback fired at all.
-            wlog("WASM: inputreport callback fired!");
-
-            let event: webhid::HidInputReportEvent = event.unchecked_into();
-            let rid = event.report_id();
-            wlog(&format!("WASM: inputreport rid=0x{:02X}", rid));
-            if rid != REPORT_ID_LONG {
-                wlog(&format!("WASM: skipping non-long report (0x{:02X})", rid));
-                return;
-            }
-
-            let data_view = event.data();
-            let len = data_view.byte_length();
-            let mut buf = vec![0u8; len];
-            for (i, byte) in buf.iter_mut().enumerate() {
-                *byte = data_view.get_uint8(i);
-            }
-
-            // Build full report with report ID prepended.
-            let mut full = [0u8; 20];
-            full[0] = REPORT_ID_LONG;
-            let copy_len = len.min(19);
-            full[1..1 + copy_len].copy_from_slice(&buf[..copy_len]);
-
-            let Some(report) = LongReport::from_bytes(&full) else {
-                wlog("WASM: failed to parse report bytes");
-                return;
-            };
-
-            wlog(&format!(
-                "WASM: parsed report: dev={:02X} fidx={:02X} fn={} sw={} err={}",
-                report.device_index().0,
-                report.feature_index().0,
-                report.function_id().0,
-                report.sw_id().0,
-                report.is_error(),
-            ));
-
-            // Try to match pending request.
-            let mut inner = inner_cb.borrow_mut();
-            wlog(&format!("WASM: {} pending requests", inner.pending.len()));
-            let matched = inner.pending.iter().position(|p| {
-                if report.is_error() {
-                    FeatureIndex(report.as_bytes()[3]) == p.feature_index
-                } else {
-                    report.feature_index() == p.feature_index
-                        && report.function_id() == p.function_id
-                        && report.sw_id() == p.sw_id
-                }
-            });
-
-            if let Some(idx) = matched {
-                let pending = inner.pending.swap_remove(idx);
-                // Serialize report bytes as JSON array for JS.
-                let bytes = js_sys::Uint8Array::from(report.as_ref());
-                let _ = pending.resolve.call1(&JsValue::NULL, &bytes);
-            } else if let Some(ref cb) = inner.notification_callback {
-                // Unmatched report = unsolicited notification.
-                // Build a JS object: { featureIndex, featureId, functionId, params }
-                let fidx = report.feature_index();
-                let feature_id = reverse_feature_lookup(&inner.features, fidx);
-                let obj = js_sys::Object::new();
-                let _ = js_sys::Reflect::set(&obj, &"featureIndex".into(), &fidx.0.into());
-                let _ = js_sys::Reflect::set(
-                    &obj,
-                    &"featureId".into(),
-                    &feature_id.map_or(0u16, |id| id.0).into(),
-                );
-                let _ = js_sys::Reflect::set(
-                    &obj,
-                    &"functionId".into(),
-                    &report.function_id().0.into(),
-                );
-                // Send raw params as Uint8Array.
-                let params = js_sys::Uint8Array::from(report.params());
-                let _ = js_sys::Reflect::set(&obj, &"params".into(), &params);
-                let _ = cb.call1(&JsValue::NULL, &obj);
-            }
-        });
-
-        {
-            let inner_ref = inner.borrow();
-            inner_ref
-                .device
-                .add_event_listener("inputreport", &input_callback);
-        }
-
-        let mut wasm_device = WasmDevice {
+        let input_callback = transport::listen(&inner);
+        let mut device = WasmDevice {
             inner,
-            _input_callback: input_callback,
+            input_callback,
         };
-
-        // Discover features.
-        wasm_device.discover_features().await?;
-
-        Ok(wasm_device)
+        if let Err(error) = device.discover_features().await {
+            let _ = device.close().await;
+            return Err(error);
+        }
+        Ok(device)
     }
 
-    /// Send a HID++ request and wait for the response.
-    async fn request_report(&self, report: &LongReport) -> Result<LongReport, JsValue> {
-        // Create a promise that resolves when we get the matching response.
-        let (promise, resolve) = {
-            let mut resolve_fn: Option<js_sys::Function> = None;
-            let promise = js_sys::Promise::new(&mut |resolve, _reject| {
-                resolve_fn = Some(resolve);
-            });
-            (
-                promise,
-                resolve_fn.ok_or_else(|| JsValue::from_str("failed to create promise"))?,
-            )
-        };
-
-        // Register pending request.
-        {
-            let mut inner = self.inner.borrow_mut();
-            inner.pending.push(Pending {
-                feature_index: report.feature_index(),
-                function_id: report.function_id(),
-                sw_id: report.sw_id(),
-                resolve,
-            });
+    pub async fn close(&self) -> Result<(), JsValue> {
+        if self.detach() {
+            let closing = self.inner.borrow().device.close();
+            JsFuture::from(closing).await?;
         }
-
-        // Send the report (skip byte 0 which is the report ID).
-        let data = js_sys::Uint8Array::from(&report.as_ref()[1..]);
-        wlog(&format!(
-            "WASM: sendReport 0x{:02X} fidx={:02X} fn={} sw={}",
-            REPORT_ID_LONG,
-            report.feature_index().0,
-            report.function_id().0,
-            report.sw_id().0,
-        ));
-
-        // CRITICAL: Get the promise BEFORE awaiting — don't hold borrow across await.
-        // The inputreport callback needs borrow_mut() and fires during our await.
-        let send_promise = {
-            let inner = self.inner.borrow();
-            inner.device.send_report(REPORT_ID_LONG, &data)
-        };
-        JsFuture::from(send_promise).await?;
-        wlog("WASM: sendReport done, waiting for response...");
-
-        // Wait for response.
-        let result = JsFuture::from(promise).await?;
-        let bytes: js_sys::Uint8Array = result.unchecked_into();
-        let mut buf = [0u8; 20];
-        bytes.copy_to(&mut buf);
-
-        LongReport::from_bytes(&buf).ok_or_else(|| JsValue::from_str("invalid response length"))
+        Ok(())
     }
 
     /// Discover all features on the device.
@@ -331,7 +173,9 @@ impl WasmDevice {
 
         // Ping.
         let ping = root::encode_ping(device_index, sw_id);
-        self.request_report(&ping).await?;
+        let reply = self.request_report(&ping).await?;
+        let protocol = root::decode_ping(&reply).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        self.inner.borrow_mut().protocol = protocol;
 
         // Find FeatureSet.
         let fs_req = root::encode_get_feature(device_index, hidpp::feature_id::FEATURE_SET, sw_id);
@@ -488,6 +332,15 @@ impl WasmDevice {
     /// Read SmartShift state. Returns `{mode, autoDisengage, torque}`.
     #[wasm_bindgen(js_name = getSmartShift)]
     pub async fn get_smart_shift(&self) -> Result<JsValue, JsValue> {
+        let state = self.read_smart_shift().await?;
+        let obj = js_sys::Object::new();
+        js_sys::Reflect::set(&obj, &"mode".into(), &format!("{:?}", state.mode).into())?;
+        js_sys::Reflect::set(&obj, &"autoDisengage".into(), &state.auto_disengage.into())?;
+        js_sys::Reflect::set(&obj, &"torque".into(), &state.tunable_torque.into())?;
+        Ok(obj.into())
+    }
+
+    async fn read_smart_shift(&self) -> Result<smart_shift::SmartShiftState, JsValue> {
         let idx = self.smart_shift_index()?;
         let enhanced = self.has_enhanced_smart_shift();
         let req = {
@@ -499,13 +352,7 @@ impl WasmDevice {
             }
         };
         let resp = self.request_report(&req).await?;
-        let state =
-            smart_shift::decode_get_mode(&resp).map_err(|e| JsValue::from_str(&format!("{e}")))?;
-        let obj = js_sys::Object::new();
-        js_sys::Reflect::set(&obj, &"mode".into(), &format!("{:?}", state.mode).into())?;
-        js_sys::Reflect::set(&obj, &"autoDisengage".into(), &state.auto_disengage.into())?;
-        js_sys::Reflect::set(&obj, &"torque".into(), &state.tunable_torque.into())?;
-        Ok(obj.into())
+        smart_shift::decode_get_mode(&resp).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     /// Set SmartShift mode. `mode` is "ratchet" or "freespin".
@@ -797,23 +644,43 @@ impl WasmDevice {
     /// Export device config as TOML string.
     #[wasm_bindgen(js_name = exportConfig)]
     pub async fn export_config(&self) -> Result<String, JsValue> {
-        // Build config manually from current values.
-        let mut toml = String::from("[device]\n");
-        toml.push_str(&format!("name = \"{}\"\n", self.name()));
+        use hidpp_device::config::{DeviceConfig, DeviceSection, DpiSection};
 
-        if let Ok(dpi) = self.get_dpi().await {
-            toml.push_str(&format!("\n[dpi]\nvalue = {dpi}\n"));
+        let device = {
+            let inner = self.inner.borrow();
+            let (major, minor) = inner.protocol;
+            DeviceSection {
+                name: inner.name.clone(),
+                pid: format!("{:04X}", inner.device.product_id()),
+                protocol: format!("{major}.{minor}"),
+                device_type: None,
+            }
+        };
+        let dpi = if self
+            .feature_index(hidpp::feature_id::ADJUSTABLE_DPI)
+            .is_ok()
+        {
+            Some(DpiSection {
+                value: self.get_dpi().await?,
+            })
+        } else {
+            None
+        };
+        let smartshift = if self.smart_shift_index().is_ok() {
+            Some(self.read_smart_shift().await?.into())
+        } else {
+            None
+        };
+        DeviceConfig {
+            device,
+            dpi,
+            smartshift,
+            wheel: None,
+            thumbwheel: None,
+            host: None,
         }
-
-        if let Ok(ss) = self.get_smart_shift().await {
-            let mode: String = js_sys::Reflect::get(&ss, &"mode".into())
-                .ok()
-                .and_then(|v| v.as_string())
-                .unwrap_or_default();
-            toml.push_str(&format!("\n[smartshift]\nmode = \"{mode}\"\n"));
-        }
-
-        Ok(toml)
+        .to_toml()
+        .map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     // --- Supported features query ---
