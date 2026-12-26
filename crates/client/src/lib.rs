@@ -33,6 +33,8 @@ pub enum Error {
     Daemon(#[from] Failure),
     #[error("device index {0:02X} is not active")]
     WrongDevice(u8),
+    #[error("multiple devices match, use 'hidpp list' and select one with --session <id>")]
+    Ambiguous,
     #[error("unexpected response from hidppd")]
     UnexpectedReply,
 }
@@ -44,6 +46,14 @@ impl From<io::Error> for Error {
             _ => Self::Connect(e),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub enum Selector {
+    #[default]
+    Auto,
+    Index(DeviceIndex),
+    Session(u64),
 }
 
 #[derive(Clone)]
@@ -82,11 +92,26 @@ impl Client {
     }
 
     pub async fn device(&self, index: Option<DeviceIndex>) -> Result<Device, Error> {
-        let info = self.status().await?.active.ok_or(Failure::Offline)?;
-        if let Some(index) = index
-            && index != info.index
-        {
-            return Err(Error::WrongDevice(index.0));
+        self.select(index.map_or(Selector::Auto, Selector::Index))
+            .await
+    }
+
+    pub async fn select(&self, selector: Selector) -> Result<Device, Error> {
+        let devices = self.status().await?.devices;
+        if devices.is_empty() {
+            return Err(Failure::Offline.into());
+        }
+        let mut matches = devices.into_iter().filter(|device| match selector {
+            Selector::Auto => true,
+            Selector::Index(index) => index == device.index,
+            Selector::Session(id) => id == device.session,
+        });
+        let info = matches.next().ok_or_else(|| match selector {
+            Selector::Index(index) => Error::WrongDevice(index.0),
+            _ => Failure::StaleSession.into(),
+        })?;
+        if matches.next().is_some() {
+            return Err(Error::Ambiguous);
         }
         Ok(Device {
             rpc: self.0.clone(),

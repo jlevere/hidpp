@@ -3,14 +3,15 @@ use hidpp_device::{Device, DeviceConfig, DeviceError};
 use hidpp_ipc::{ButtonChange, Failure, Operation, Reply, SmartShiftChange, WheelChange};
 
 use crate::{
+    DaemonEvent,
     config::Config,
-    server::{Request, Server},
+    server::{Request, Session},
 };
 
 pub(crate) async fn process(
     device: &Device,
     cfg: &Config,
-    server: &Server,
+    session: &Session<'_>,
     mut requests: tokio::sync::mpsc::Receiver<Request>,
 ) {
     while let Some(request) = requests.recv().await {
@@ -18,7 +19,7 @@ pub(crate) async fn process(
             continue;
         }
         let result = match validate(cfg, &request.operation) {
-            Ok(()) => apply(device, request.operation, server)
+            Ok(()) => apply(device, request.operation, session)
                 .await
                 .map_err(|e| Failure::Device(e.to_string())),
             Err(err) => Err(err),
@@ -46,7 +47,7 @@ fn validate(cfg: &Config, op: &Operation) -> Result<(), Failure> {
 async fn apply(
     device: &Device,
     operation: Operation,
-    server: &Server,
+    session: &Session<'_>,
 ) -> Result<Reply, DeviceError> {
     let reply = match operation {
         Operation::Battery => Reply::Battery(device.battery_status().await?),
@@ -102,7 +103,7 @@ async fn apply(
                 .map_err(|e| DeviceError::InvalidSetting(e.to_string()))?;
             let result = device.import_config(&config).await;
             if config.dpi.is_some() {
-                server.dpi(device.dpi_get().await.ok());
+                session.publish(DaemonEvent::Dpi(device.dpi_get().await.ok()));
             }
             result?;
             Reply::Applied
@@ -116,8 +117,11 @@ async fn apply(
             Reply::Raw(response.params().to_vec())
         }
     };
+    if let Reply::Battery(battery) = &reply {
+        session.publish(battery.into());
+    }
     if let Reply::Dpi(dpi) = &reply {
-        server.dpi(Some(*dpi));
+        session.publish(DaemonEvent::Dpi(Some(*dpi)));
     }
     Ok(reply)
 }
