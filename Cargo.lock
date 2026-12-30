@@ -1047,7 +1047,7 @@ checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
 name = "hidpp"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "bitflags 2.13.2",
  "serde",
@@ -1056,7 +1056,7 @@ dependencies = [
 
 [[package]]
 name = "hidpp-cli"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1070,7 +1070,7 @@ dependencies = [
 
 [[package]]
 name = "hidpp-client"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "futures",
  "hidpp",
@@ -1081,7 +1081,7 @@ dependencies = [
 
 [[package]]
 name = "hidpp-core"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "hidpp",
  "serde",
@@ -1091,7 +1091,7 @@ dependencies = [
 
 [[package]]
 name = "hidpp-daemon"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "block2",
@@ -1118,7 +1118,7 @@ dependencies = [
 
 [[package]]
 name = "hidpp-desktop"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1134,7 +1134,7 @@ dependencies = [
 
 [[package]]
 name = "hidpp-device"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "hidpp",
  "hidpp-core",
@@ -1146,7 +1146,7 @@ dependencies = [
 
 [[package]]
 name = "hidpp-ipc"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "hidpp",
  "rustix",
@@ -1159,20 +1159,22 @@ dependencies = [
 
 [[package]]
 name = "hidpp-transport"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "async-hid",
  "async-trait",
  "futures-core",
  "futures-lite",
  "hidpp",
+ "objc2-core-foundation",
+ "objc2-io-kit",
  "thiserror 2.0.24",
  "tokio",
 ]
 
 [[package]]
 name = "hidpp-web"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "futures-channel",
  "futures-lite",

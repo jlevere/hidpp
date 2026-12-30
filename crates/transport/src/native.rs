@@ -1,10 +1,14 @@
+#[cfg(target_os = "macos")]
+mod macos;
 mod receiver;
+#[cfg(not(target_os = "macos"))]
+use async_hid::DeviceWriter;
+#[cfg(target_os = "macos")]
+use macos::DeviceWriter;
 
 use std::time::Duration;
 
-use async_hid::{
-    AsyncHidRead, AsyncHidWrite, Device, DeviceEvent, DeviceId, DeviceWriter, HidBackend, HidError,
-};
+use async_hid::{AsyncHidRead, AsyncHidWrite, Device, DeviceEvent, DeviceId, HidBackend, HidError};
 use futures_lite::{Stream, StreamExt, future::block_on, stream};
 use hidpp::{
     DeviceIndex,
@@ -51,8 +55,7 @@ impl Interface {
     }
 
     pub async fn connect(&self) -> Result<NativeTransport, TransportError> {
-        let (reader, writer) = self.0.open().await?;
-        Ok(NativeTransport::new(reader, writer, self.0.product_id))
+        NativeTransport::open(&self.0).await
     }
 }
 
@@ -146,8 +149,7 @@ impl NativeEnumerator {
             .iter()
             .find(|d| path(&d.id) == info.path)
             .ok_or(TransportError::DeviceNotFound)?;
-        let (reader, writer) = device.open().await?;
-        Ok(NativeTransport::new(reader, writer, device.product_id))
+        NativeTransport::open(device).await
     }
 }
 
@@ -169,23 +171,26 @@ impl Drop for NativeTransport {
 }
 
 impl NativeTransport {
-    fn new(
-        reader: impl AsyncHidRead + Send + 'static,
-        writer: DeviceWriter,
-        product_id: u16,
-    ) -> Self {
+    async fn open(device: &Device) -> Result<Self, TransportError> {
+        #[cfg(target_os = "macos")]
+        let (reader, writer) = (
+            device.open_readable().await?,
+            DeviceWriter::open(&device.id).await?,
+        );
+        #[cfg(not(target_os = "macos"))]
+        let (reader, writer) = device.open().await?;
         let (reply_tx, replies) = broadcast::channel(16);
         let (notification_tx, notifications) = broadcast::channel(64);
         let (router, receiver) = receiver::channel();
         let reader = tokio::spawn(read_reports(reader, reply_tx, notification_tx, router));
-        Self {
+        Ok(Self {
             writer: Mutex::new(writer),
             receiver,
-            product_id,
+            product_id: device.product_id,
             replies,
             notifications,
             reader,
-        }
+        })
     }
 
     pub fn product_id(&self) -> u16 {

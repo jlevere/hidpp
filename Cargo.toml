@@ -16,7 +16,7 @@ members = [
 default-members = ["crates/desktop", "crates/core", "crates/ipc", "crates/client", "crates/cli", "crates/daemon", "crates/device", "crates/protocol", "crates/transport"]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
