@@ -766,7 +766,7 @@ impl WasmDevice {
         Ok(obj.into())
     }
 
-    /// Set button reporting. `flags`: bit0=divert, bit1=rawXY, bit2=persist.
+    /// Set button reporting. `flags`: bit0=divert, bit2=persist, bit4=rawXY, each followed by its validity bit.
     #[wasm_bindgen(js_name = setButtonReporting)]
     pub async fn set_button_reporting(
         &self,

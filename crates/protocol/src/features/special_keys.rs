@@ -73,7 +73,7 @@ impl ControlReporting {
 
     /// Whether raw XY data is reported when diverted.
     pub fn raw_xy_enabled(&self) -> bool {
-        (self.flags & 0x02) != 0
+        (self.flags & 0x10) != 0
     }
 
     /// Whether diversion persists across power cycles.
@@ -201,6 +201,24 @@ mod tests {
         assert!(info.is_divertable());
         assert!(info.is_persistently_divertable());
         assert!(!info.is_virtual());
+    }
+
+    #[test]
+    fn raw_motion_is_independent_of_diversion_validity() {
+        // MX Master 3S GetCtrlIdReporting for the thumb gesture button.
+        let mut report = LongReport::new();
+        report.as_bytes_mut()[4..7].copy_from_slice(&[0x00, 0xc3, 0x11]);
+        let gesture = decode_get_ctrl_id_reporting(&report).unwrap();
+        assert!(gesture.is_diverted());
+        assert!(gesture.raw_xy_enabled());
+
+        // A plain button diversion sets the validity bit but requests no motion.
+        report.as_bytes_mut()[6] = 0x03;
+        assert!(
+            !decode_set_ctrl_id_reporting(&report)
+                .unwrap()
+                .raw_xy_enabled()
+        );
     }
 
     #[test]
