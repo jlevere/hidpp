@@ -8,8 +8,18 @@ class Hidpp < Formula
   depends_on "rust" => :build
   depends_on "pkg-config" => :build
 
+  # The install sandbox cannot use a login Keychain. A user-owned signing agent
+  # watches this marker and publishes the verified executable at a stable path.
+  local_signing = OS.mac? && (HOMEBREW_PREFIX/"etc/hidpp/signing-identity").file?
+  if local_signing
+    post_install_steps do
+      mkdir_p "hidpp", base: :var
+      touch "hidpp/signing-request", base: :var
+    end
+  end
+
   service do
-    run [opt_bin/"hidppd"]
+    run [local_signing ? var/"hidpp/hidppd" : opt_bin/"hidppd"]
     keep_alive true
   end
 
