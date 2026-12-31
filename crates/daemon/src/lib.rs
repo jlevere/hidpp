@@ -63,6 +63,8 @@ pub async fn run(
     let (control, commands) = mpsc::channel(1);
     let server = server::Server::new(&std::path::absolute(path)?, control);
     ready()?;
+    #[cfg(target_os = "macos")]
+    hidpp_ipc::notifications::announce_ready();
     tokio::select! {
         result = server.listen(listener) => result,
         () = supervise(path,index,commands,&server) => Ok(()),
@@ -77,7 +79,7 @@ async fn supervise(
 ) {
     let (power, wake) = mpsc::channel(1);
     #[cfg(target_os = "macos")]
-    let _power = platform::watch_power(power);
+    let _power = hidpp_ipc::notifications::watch_power(power);
     #[cfg(not(target_os = "macos"))]
     drop(power);
     let mut controls = Controls { commands, wake };

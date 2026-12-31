@@ -1094,9 +1094,7 @@ name = "hidpp-daemon"
 version = "0.6.1"
 dependencies = [
  "anyhow",
- "block2",
  "clap",
- "dispatch2",
  "enigo",
  "futures",
  "hidpp",
@@ -1121,10 +1119,14 @@ name = "hidpp-desktop"
 version = "0.6.1"
 dependencies = [
  "anyhow",
+ "block2",
  "clap",
  "futures",
  "hidpp-client",
+ "hidpp-ipc",
  "muda",
+ "objc2-app-kit",
+ "objc2-foundation",
  "tao",
  "tokio",
  "tracing",
@@ -1148,6 +1150,8 @@ dependencies = [
 name = "hidpp-ipc"
 version = "0.6.1"
 dependencies = [
+ "block2",
+ "dispatch2",
  "hidpp",
  "rustix",
  "serde",
@@ -1155,6 +1159,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
