@@ -1,6 +1,8 @@
 mod icon;
 mod service;
 mod tray;
+#[cfg(target_os = "macos")]
+mod wake;
 
 use std::{path::PathBuf, process::Stdio, time::Duration};
 
@@ -65,7 +67,13 @@ fn main() -> anyhow::Result<()> {
     let mut tray = tray::build(&menu)?;
     tray.update(None);
     let mut config_path: Option<PathBuf> = None;
-    let (tx, rx) = mpsc::channel(1);
+    let (reload, rx) = mpsc::channel(1);
+    let (signal, available) = mpsc::channel(1);
+    #[cfg(target_os = "macos")]
+    let _ready = {
+        wake::observe(signal.clone());
+        hidpp_ipc::notifications::watch_ready(signal.clone())
+    };
     let proxy = event_loop.create_proxy();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -74,7 +82,12 @@ fn main() -> anyhow::Result<()> {
         .name("hidpp-client".into())
         .spawn(move || {
             let exit = WorkerExit(proxy);
-            runtime.block_on(worker(&exit.0, rx, options.start_service || is_bundled()));
+            runtime.block_on(worker(
+                &exit.0,
+                rx,
+                available,
+                options.start_service || is_bundled(),
+            ));
         })?;
 
     event_loop.run(move |event, _, flow| {
@@ -90,7 +103,14 @@ fn main() -> anyhow::Result<()> {
             DesktopEvent::Menu(event) => match tray.on_menu(&event.id, config_path.as_deref()) {
                 Some(Command::Quit) => *flow = ControlFlow::Exit,
                 Some(Command::Reconnect) => {
-                    let _ = tx.try_send(());
+                    // A click on "Connect to Service" racing automatic recovery
+                    // must never reload device settings on the new connection.
+                    let command = if config_path.is_some() {
+                        &reload
+                    } else {
+                        &signal
+                    };
+                    let _ = command.try_send(());
                 }
                 None => {}
             },
@@ -107,17 +127,24 @@ fn is_bundled() -> bool {
 async fn worker(
     proxy: &EventLoopProxy<DesktopEvent>,
     mut reconnect: mpsc::Receiver<()>,
+    mut available: mpsc::Receiver<()>,
     mut start: bool,
 ) {
     loop {
+        // Only a new connection consumes these signals. A final buffered status
+        // from the previous daemon can arrive after its replacement is ready.
+        let _ = available.try_recv();
         match session(proxy, &mut reconnect, start).await {
             Ok(()) => return,
             Err(error) => tracing::warn!(%error, "service unavailable"),
         }
         start = false;
-        if proxy.send_event(DesktopEvent::Status(None)).is_err() || reconnect.recv().await.is_none()
-        {
+        if proxy.send_event(DesktopEvent::Status(None)).is_err() {
             return;
+        }
+        tokio::select! {
+            command = reconnect.recv() => if command.is_none() { return; },
+            Some(()) = available.recv() => {}
         }
     }
 }

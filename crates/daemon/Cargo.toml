@@ -26,8 +26,6 @@ anyhow = { workspace = true }
 enigo = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-block2 = "0.6"
-dispatch2 = "0.3"
 objc2-core-foundation = "0.3"
 objc2-io-kit = "0.3"
 tracing-oslog = { version = "0.3" }

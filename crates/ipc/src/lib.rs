@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+pub mod notifications;
 pub mod transport;
 
 use hidpp::features::{
